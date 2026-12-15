@@ -270,7 +270,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'mlx', 'mlx_whisper',
+        'mlx', 'mlx_whisper', 'mlx_audio',
         'modelscope',
         'tensorflow', 'keras',
         'PyQt5', 'PyQt-Fluent-Widgets', 'qfluentwidgets',
@@ -328,6 +328,21 @@ app = BUNDLE(
     bundle_identifier='com.subforge.app',
     info_plist={
         'CFBundleDisplayName': 'SubForge',
+        'CFBundleDocumentTypes': [{
+            'CFBundleTypeName': '字幕文件',
+            'CFBundleTypeExtensions': ['srt', 'vtt', 'ass'],
+            'CFBundleTypeRole': 'Editor',
+            'LSHandlerRank': 'Alternate',
+            'LSItemContentTypes': ['org.matroska.srt', 'public.webvtt', 'com.subforge.ass'],
+        }],
+        'UTImportedTypeDeclarations': [
+            {'UTTypeIdentifier': identifier, 'UTTypeConformsTo': ['public.plain-text'],
+             'UTTypeDescription': description, 'UTTypeTagSpecification': {'public.filename-extension': [ext]}}
+            for identifier, description, ext in [
+                ('org.matroska.srt','SubRip','srt'), ('public.webvtt','WebVTT','vtt'),
+                ('com.subforge.ass','Advanced SubStation Alpha','ass')
+            ]
+        ],
         'CFBundleDevelopmentRegion': 'zh-Hans',
         'CFBundleLocalizations': ['zh-Hans'],
         'CFBundleShortVersionString': APP_VERSION,

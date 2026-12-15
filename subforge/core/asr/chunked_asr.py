@@ -259,6 +259,8 @@ class ChunkedASR:
             # 为当前 chunk 创建独立的 ASR 实例
             # 使用 chunk_bytes 作为音频输入
             asr_kwargs = dict(self.asr_kwargs)
+            if asr_kwargs.get("review_audio_path"):
+                asr_kwargs["review_offset_ms"] = asr_kwargs.get("review_offset_ms", 0) + offset_ms
             if callable(segment_callback):
                 asr_kwargs["segment_callback"] = lambda data: publish_chunk(idx, data)
             chunk_asr = self.asr_class(chunk_bytes, **asr_kwargs)

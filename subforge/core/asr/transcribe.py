@@ -4,6 +4,7 @@ from pathlib import Path
 from subforge.core.asr.asr_data import ASRData
 from subforge.core.asr.chunked_asr import ChunkedASR
 from subforge.core.asr.faster_whisper import FasterWhisperASR
+from subforge.core.asr.transcribe2 import Transcribe2ASR, local_reviewer
 from subforge.core.asr.whisper_api import WhisperAPI
 from subforge.core.asr.whisper_cpp import WhisperCppASR
 from subforge.core.asr.whisperx_asr import WhisperXASR, _compound_timing_candidates
@@ -51,6 +52,7 @@ def transcribe(
 
     diarization_mode = getattr(config, "speaker_diarization", "off")
     diarization_turns = None
+    num_speakers = None
     if diarization_mode != "off":
         from subforge.core.asr.speaker_diarization import (
             diarize_audio,
@@ -114,8 +116,18 @@ def transcribe(
         str(config.transcribe_language or "").strip().lower() in {"", "auto"}
         or bool(getattr(config, "detect_additional_languages", False))
     )
-    preserve_original_signal = preserve_multiple_speakers or preserve_language_switches
-    if preserve_multiple_speakers:
+    native_transcribe2 = config.transcribe_model == TranscribeModelEnum.TRANSCRIBE2
+    dialogue = bool(diarization_turns) and native_transcribe2 and (
+        diarization_mode == "two" or num_speakers == 2
+    ) and (config.transcribe_language or "auto").lower() in {"en", "auto"}
+    stereo = None
+    dialogue_engine: Transcribe2ASR | None = None
+    source_media = getattr(config, "source_media_path", "") or audio_path
+    preserve_original_signal = native_transcribe2 or preserve_multiple_speakers or preserve_language_switches
+    if native_transcribe2:
+        callback(6, "Transcribe 2 使用原声，保留低声对白和叠说…")
+        audio_for_asr = audio_path
+    elif preserve_multiple_speakers:
         logger.info("Multi-speaker mode retains original audio and skips enhancement")
         callback(22, "Using original audio to preserve all speakers...")
     elif preserve_language_switches:
@@ -172,7 +184,20 @@ def transcribe(
         # Fallback: transcribe full audio
         if asr_data is None:
             callback(25 if preserve_multiple_speakers else 10, "Preparing transcription...")
-            asr = _create_asr_instance(audio_for_asr, config, on_segment=on_segment)
+            asr = _create_asr_instance(
+                audio_for_asr, config, on_segment=on_segment,
+                review_audio_path=audio_path if audio_for_asr != audio_path else None,
+            )
+            if dialogue and isinstance(asr, Transcribe2ASR):
+                from subforge.core.asr.dialogue_audio import calibrate
+
+                stereo = calibrate(source_media, audio_path, diarization_turns)
+                if stereo:
+                    dialogue_engine = asr
+                    asr.dialogue_request = {
+                        "source": source_media,
+                        "regions": diarization_turns.overlap_regions,
+                    }
             callback(30, "Sending audio to ASR engine...")
 
             def _asr_progress(progress: int, message: str) -> None:
@@ -189,7 +214,7 @@ def transcribe(
             removed = before_clip - len(asr_data.segments)
             if removed:
                 logger.warning(
-                    "Removed %d ASR segments beyond the source duration",
+                    "Removed %d ASR segments outside the media or with non-positive duration",
                     removed,
                 )
 
@@ -295,7 +320,7 @@ def transcribe(
             ),
             corroborating_speech_segments=corroborating_speech,
             media_duration_ms=source_duration_ms,
-            defer_short_groups=config.transcribe_model == TranscribeModelEnum.WHISPERX,
+            defer_short_groups=native_transcribe2 or config.transcribe_model == TranscribeModelEnum.WHISPERX,
         )
 
         # Remove duplicate text emitted around VAD/chunk boundaries before the
@@ -321,7 +346,7 @@ def transcribe(
         asr_data.timing_speech_segments = high_confidence_speech
         asr_data.media_duration_ms = source_duration_ms
 
-        if config.transcribe_model == TranscribeModelEnum.WHISPERX:
+        if native_transcribe2 or config.transcribe_model == TranscribeModelEnum.WHISPERX:
             from subforge.core.asr.final_coverage import repair_final_coverage
             from subforge.core.asr.non_speech_review import review_non_speech
             from subforge.core.asr.repetition_review import review_repetitions
@@ -344,6 +369,13 @@ def transcribe(
                 analysis_context=analysis_context,
             )
 
+            if diarization_turns and analysis_context is not None:
+                from subforge.core.asr.speaker_diarization import review_isolated_speaker_timing
+
+                review_isolated_speaker_timing(
+                    asr_data, diarization_turns, analysis_context, config, _create_single_asr,
+                    lambda *_: callback(94, "Verifying isolated speaker timing..."),
+                )
             callback(94, "Checking final subtitles against original speech...")
             asr_data = repair_final_coverage(
                 asr_data,
@@ -370,7 +402,17 @@ def transcribe(
                 model=getattr(config, "diarization_model", ""),
                 token=getattr(config, "diarization_token", ""),
                 model_dir=getattr(config, "diarization_model_dir", "") or None,
+                review_dialogue=dialogue,
+                dialogue_stereo=(source_media, stereo) if stereo else None,
             )
+            if stereo and dialogue_engine is not None:
+                from subforge.core.asr.dialogue_overlap import apply_overlaps
+                from subforge.core.asr.incidental_voice import verify_incidental
+
+                verify_incidental(asr_data, source_media, audio_path, stereo, diarization_turns)
+                apply_overlaps(
+                    asr_data, dialogue_engine.dialogue_candidates, stereo, diarization_turns
+                )
 
         return asr_data
     finally:
@@ -392,6 +434,7 @@ def _should_use_outer_vad(config: TranscribeConfig) -> bool:
     """
     return config.transcribe_model not in {
         TranscribeModelEnum.WHISPER_CPP,
+        TranscribeModelEnum.TRANSCRIBE2,
         TranscribeModelEnum.WHISPERX,
     }
 
@@ -573,6 +616,17 @@ def _create_single_asr(audio_path: str, config: TranscribeConfig):
     """Create a single ASR instance (no chunking) for a short audio segment."""
     model_type = config.transcribe_model
 
+    if model_type == TranscribeModelEnum.TRANSCRIBE2:
+        # Short second opinions use an already installed large-v3. With no
+        # local reviewer, re-decode just this window, never recurse or download.
+        reviewer = local_reviewer(
+            Path(config.faster_whisper_model_dir or ""), config.whisperx_model or ""
+        )
+        if not reviewer:
+            return Transcribe2ASR(audio_path, config, review=False)
+        kwargs = _build_whisperx_kwargs(config, use_cache=False)
+        kwargs.update(whisper_model=reviewer, align_model="", detect_additional_languages=False)
+        return WhisperXASR(audio_path, **kwargs)
     if model_type == TranscribeModelEnum.WHISPER_CPP:
         return WhisperCppASR(
             audio_path, **_build_whisper_cpp_kwargs(config, use_vad=False, use_cache=False)
@@ -589,10 +643,15 @@ def _create_single_asr(audio_path: str, config: TranscribeConfig):
         raise ValueError(f"Invalid transcription model: {model_type}")
 
 
-def _create_asr_instance(audio_path: str, config: TranscribeConfig, on_segment=None) -> ChunkedASR:
+def _create_asr_instance(
+    audio_path: str, config: TranscribeConfig, on_segment=None, *, review_audio_path=None
+) -> ChunkedASR | Transcribe2ASR:
     """Create appropriate ASR instance based on configuration."""
     model_type = config.transcribe_model
 
+    if model_type == TranscribeModelEnum.TRANSCRIBE2:
+        # Cohere splits at quiet boundaries internally and aligns across them.
+        return Transcribe2ASR(audio_path, config, on_segment)
     if model_type == TranscribeModelEnum.WHISPER_CPP:
         return ChunkedASR(
             asr_class=WhisperCppASR,
@@ -610,11 +669,12 @@ def _create_asr_instance(audio_path: str, config: TranscribeConfig, on_segment=N
         return ChunkedASR(
             asr_class=WhisperXASR,
             audio_path=audio_path,
-            asr_kwargs=_build_whisperx_kwargs(
-                config,
-                use_cache=False,
-                segment_callback=on_segment,
-            ),
+            asr_kwargs={
+                **_build_whisperx_kwargs(config, use_cache=False, segment_callback=on_segment),
+                # Long clips are split into MP3 chunks even without enhancement.
+                # Quantity verification must listen to the original PCM timeline.
+                "review_audio_path": review_audio_path or audio_path,
+            },
             chunk_concurrency=1,
             chunk_length=30 * 60,
             chunk_overlap=15,

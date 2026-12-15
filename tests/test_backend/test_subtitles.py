@@ -122,6 +122,7 @@ def test_export_get_supports_unicode_filename(tmp_path, filename):
 ])
 @pytest.mark.parametrize("source,target", [
     ("Hello world.\nWelcome back.", "你好 世界\n欢迎回来"),
+    ("Hello, world. Ready?", "你好  世界  准备好了吗"),
     ("오늘 날씨가 좋아요.", "今天天气很好"),
     ("今日はいい天気ですね。", "今天天气很好"),
     ("First source line\nSecond source line", ""),

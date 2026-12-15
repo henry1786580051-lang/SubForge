@@ -27,12 +27,27 @@ _COMPLETE_NOMINAL_SUPERLATIVE = re.compile(
 )
 _STANDALONE_DANG = re.compile(r"(?:^|[\s，,])当$")
 _ELLIPSIS_END = re.compile(r"…+[）)】\]\"'’”]*$")
+_TIME_COUNT = re.compile(
+    r"^(?:[几幾数數两兩一二三四五六七八九十百半]+|\d+(?:\.\d+)?)"
+    r"(?:个|個)?(?:天|周|週|星期|月|年|小时|小時|分钟|分鐘|秒)"
+)
 
 
 def detect_structural_tail_boundary(
     features: ChineseBoundaryFeatures,
 ) -> BoundarySignalMatch | None:
     """Return structural-tail signals at legacy precedence."""
+    a, b = features.compact_left, features.compact_right
+    if not features.left_has_terminal_punctuation and (
+        (re.search(r"(?:过去|過去|最近|未来|未來|长达|長達)$", a)
+         and not re.search(r"(?:走|开|開|驶|駛|挤|擠|跑|看|飞|飛|转|轉)[过過]去$", a)
+         and _TIME_COUNT.match(b))
+        or (re.search(r"(?:因为|因為|所以)(?:我|我们|我們)想$", a)
+            and re.match(r"^(?:让|讓|把|请|請|去|给|給|要)", b))
+        or (re.search(r"(?:放手|松手|鬆手|停下|离开|離開)[時时]的$", a)
+            and re.match(r"^(?:任何|任意|那个|那個)?位置", b))
+    ):
+        return _match("unfinished Chinese grammatical structure")
     if features.canonical_left in {
         "而在过去",
         "在过去",

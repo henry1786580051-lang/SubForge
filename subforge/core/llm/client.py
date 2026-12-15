@@ -18,6 +18,7 @@ from subforge.core.utils.cache import get_llm_cache, memoize
 from subforge.core.utils.logger import setup_logger
 
 from .anthropic_client import MiniMaxAnthropicClient
+from .openai_compat import adapt_openai_request
 from .request_logger import create_logging_http_client, log_llm_error, log_llm_response
 from .telemetry import LLMTaskTelemetry, telemetry_for_client
 
@@ -533,6 +534,14 @@ def _call_llm_once(
     ):
         request_kwargs["temperature"] = temperature
 
+    request_kwargs = adapt_openai_request(
+        model,
+        str(getattr(client, "_subforge_base_url", "") or getattr(client, "base_url", "")),
+        request_kwargs,
+        reasoning_mode=reasoning_mode,
+        max_output_tokens=max_output_tokens,
+    )
+
     try:
         response = client.chat.completions.create(
             model=model,
@@ -558,6 +567,24 @@ def _call_llm_once(
             succeeded=True,
             reasoning_mode=reasoning_mode,
         )
+    return response
+
+
+def probe_llm_connection(client: Any, model: str) -> Any:
+    """Make one uncached, provider-adapted probe without task retry waits."""
+    from .response import get_response_text
+
+    response = _call_llm_once(
+        [{"role": "user", "content": "Reply with OK."}],
+        model,
+        temperature=0,
+        client=client,
+        max_tokens=1024,
+        _subforge_reasoning_mode="disabled",
+    )
+    # A 200 with only reasoning or an exhausted output budget is not a usable
+    # connection for subtitle work. Do not report it as a successful test.
+    get_response_text(response)
     return response
 
 

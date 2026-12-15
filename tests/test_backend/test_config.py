@@ -4,10 +4,12 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 
 import app.api.config as config_module
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -374,7 +376,7 @@ def test_llm_connection_reuses_protocol_aware_client(monkeypatch):
     class Completions:
         def create(self, **kwargs):
             calls["request"] = kwargs
-            return object()
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))])
 
     class Client:
         chat = type("Chat", (), {"completions": Completions()})()
@@ -409,6 +411,54 @@ def test_llm_connection_reuses_protocol_aware_client(monkeypatch):
     }
     assert calls["request"]["model"] == "MiniMax-M3"
     assert calls["closed"] is client
+
+
+@pytest.mark.parametrize(("status", "content", "ok"), [
+    (200, "OK", True), (200, None, False), (400, None, False),
+    (401, None, False), (429, None, False),
+])
+def test_openai_connection_check_uses_wire_compatible_request_and_closes_client(
+    monkeypatch, status, content, ok
+):
+    import openai
+
+    requests = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        # Reproduce the official server's contract rather than accepting any
+        # kwargs passed to a mock SDK method.
+        assert "max_tokens" not in body
+        assert body["max_completion_tokens"] == 1024
+        assert body["reasoning_effort"] == "none"
+        if status != 200:
+            return httpx.Response(status, json={"error": {"message": "test failure"}})
+        return httpx.Response(200, json={
+            "id": "chatcmpl-probe", "object": "chat.completion", "created": 0,
+            "model": "gpt-6.1-terra",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": content,
+            }}],
+        })
+
+    client = openai.OpenAI(
+        api_key="test-key", max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr(config_module, "get_llm_runtime_config", lambda: config_module.LlmRuntimeConfig(
+        provider="openai", base_url="https://api.openai.com/v1",
+        api_key="private-key", model="gpt-6.1-terra",
+    ))
+    monkeypatch.setattr("subforge.core.llm.create_client", lambda **_kwargs: client)
+
+    result = asyncio.run(config_module.test_llm_connection())
+
+    assert result["ok"] is ok
+    assert len(requests) == 1
+    assert client.is_closed()
+    if status != 200:
+        assert result["error"].startswith(f"HTTP {status}:")
 
 
 def test_azure_translator_connection_uses_private_persisted_key(monkeypatch):

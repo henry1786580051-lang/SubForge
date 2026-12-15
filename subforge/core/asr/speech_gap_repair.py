@@ -12,6 +12,27 @@ Word = dict[str, Any]
 MAX_BOUNDARY_SHIFT_SECONDS = 3.0
 
 
+def subtract_non_speech_ranges(
+    speech: list[tuple[int, int]], ranges: list[dict],
+) -> list[tuple[int, int]]:
+    """Remove only corroborated non-speech, preserving other speech in the gap."""
+    for item in ranges:
+        start, end = item.get("start"), item.get("end")
+        if (
+            not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+            or not math.isfinite(start) or not math.isfinite(end) or end <= start
+        ):
+            continue
+        lo, hi = round(start * 1000), round(end * 1000)
+        speech = [
+            piece
+            for a, b in speech
+            for piece in ((a, min(b, lo)), (max(a, hi), b))
+            if piece[1] > piece[0]
+        ]
+    return speech
+
+
 def word_key(word: Word) -> str:
     text = str(word.get("word", word.get("text", "")))
     return "".join(re.findall(r"\w+", text.casefold().replace("’", "'")))
@@ -163,6 +184,8 @@ def coverage_review_ranges(issues: list[dict]) -> str:
 
 
 def coverage_issue_message(issues: list[dict]) -> str:
+    if issues and all(i.get("reason") == "uncertain_speaker_timing" for i in issues):
+        return f"Speaker timing needs review: {coverage_review_ranges(issues)}. Partial subtitles have been preserved."
     if any(i.get("reason") == "suspected_repetition" for i in issues):
         return (
             "Repeated subtitles could not be verified against the original audio. "

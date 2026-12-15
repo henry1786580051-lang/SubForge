@@ -49,8 +49,10 @@ def reveal_in_explorer(file_path):
         else:
             # Linux 没有统一的选中文件方式，打开父文件夹
             subprocess.Popen(["xdg-open", os.path.dirname(file_path)])
+        return True
     except (OSError, subprocess.SubprocessError):
         logger.warning(f"can not reveal in explorer: {file_path}")
+        return False
 
 
 def open_file(path):
@@ -135,15 +137,7 @@ def get_available_transcribe_models() -> list[TranscribeModelEnum]:
     Returns:
         list[TranscribeModelEnum]: 可用的转录模型列表
     """
-    all_models = list(TranscribeModelEnum)
-
-    # macOS 上过滤掉 FasterWhisper
-    if is_macos():
-        return [
-            model for model in all_models if model != TranscribeModelEnum.FASTER_WHISPER
-        ]
-
-    return all_models
+    return [m for m in TranscribeModelEnum if is_model_available(m)]
 
 
 def is_model_available(model: TranscribeModelEnum) -> bool:
@@ -156,6 +150,10 @@ def is_model_available(model: TranscribeModelEnum) -> bool:
     Returns:
         bool: 如果模型可用返回 True，否则返回 False
     """
+    if model == TranscribeModelEnum.TRANSCRIBE2:
+        from subforge.core.asr.transcribe2_model import supported
+
+        return supported()
     # FasterWhisper 在 macOS 上不可用
     if is_macos() and model == TranscribeModelEnum.FASTER_WHISPER:
         return False

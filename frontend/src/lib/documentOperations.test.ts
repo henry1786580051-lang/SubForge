@@ -17,7 +17,7 @@ it("blocks import during a task without even reading the new file", async () => 
 it("keeps path and contents paired until reading succeeds", async () => {
   let resolve!: (value: { file_path: string; segments: typeof segment[]; count: number; format: string }) => void;
   const pending = new Promise<{ file_path: string; segments: typeof segment[]; count: number; format: string }>((done) => { resolve = done; });
-  useAppStore.setState({ currentTaskId: "previous-completed-task" });
+  useAppStore.setState({ currentTaskId: "previous-completed-task", step: "import", reviewMedia: "previous.mp3" });
   const importing = importSubtitleDocument(() => pending);
   expect(useAppStore.getState().subtitleFile).toBe("old.srt");
   expect(useAppStore.getState().currentTaskId).toBeNull();
@@ -27,6 +27,8 @@ it("keeps path and contents paired until reading succeeds", async () => {
   resolve({ file_path: "new.srt", segments: [{ ...segment, text: "New" }], count: 1, format: "srt" });
   await importing;
   expect(useAppStore.getState().subtitleFile).toBe("new.srt");
+  expect(useAppStore.getState().reviewMedia).toBeNull();
+  expect(useAppStore.getState().step).toBe("subtitle");
   expect(useAppStore.getState().subtitles[0].text).toBe("New");
 });
 it("preserves the original document if reading fails", async () => {

@@ -21,7 +21,7 @@ export const LLM_PROVIDERS: ReadonlyArray<LlmProviderDefinition> = [
   { id: "custom", name: "自定义", baseUrl: "" },
 ];
 
-export type SettingsView = "general" | "llm" | "asr" | "subtitle" | "files";
+export type SettingsView = "general" | "llm" | "asr" | "models" | "subtitle" | "files";
 
 export const ENGLISH_LENGTH_PRESETS = [
   { label: "紧凑", value: 14, description: "目标 14 词 · 最多 18 词" },
@@ -37,6 +37,7 @@ export const SETTINGS_VIEWS: ReadonlyArray<{
 }> = [
   { id: "general", label: "通用", description: "外观、快捷键与使用支持", icon: "solar:settings-linear" },
   { id: "llm", label: "LLM 服务", description: "服务商、模型与性能", icon: "solar:server-square-cloud-linear" },
+  { id: "models", label: "模型管理", description: "本地识别、声纹与对齐模型", icon: "solar:layers-linear" },
   { id: "asr", label: "语音识别", description: "引擎、模型与时间轴", icon: "solar:microphone-3-linear" },
   { id: "subtitle", label: "字幕处理", description: "翻译、断句与输出", icon: "solar:subtitles-linear" },
   { id: "files", label: "文件与存储", description: "工作目录", icon: "solar:folder-with-files-linear" },
@@ -63,7 +64,4 @@ export const FASTER_WHISPER_MODELS = [
   { id: "large-v3-turbo", name: "Large V3 Turbo", size: "1.7GB", desc: "V3 蒸馏版，速度提升 8 倍，质量略低于 V3" },
 ] as const;
 
-export const MLX_WHISPER_MODELS = FASTER_WHISPER_MODELS.map((model) => ({
-  ...model,
-  onDemand: true,
-}));
+export const MLX_WHISPER_MODELS = FASTER_WHISPER_MODELS;

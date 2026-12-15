@@ -55,6 +55,7 @@ faster-whisper = [
     "faster-whisper>=1.2.1,<2",
 ]
 whisperx = [
+    "pyobjc-framework-SoundAnalysis>=10; platform_system == 'Darwin'",
     "mlx-whisper>=0.4.2; platform_system == 'Darwin' and platform_machine == 'arm64'",
     "whisperx>=3.8.6,<3.9.0",
     "pyannote.audio>=4.0,<5",
@@ -112,7 +113,18 @@ override-dependencies = [
     "numpy>=2.1,<3",
 ]
 
+# Only the local Cohere ASR path of mlx-audio is used. The full distribution's
+# TTS/LLM dependencies require Transformers 5, incompatible with WhisperX.
+[[tool.uv.dependency-metadata]]
+name = "mlx-audio"
+version = "0.6.11"
+requires-python = ">=3.11"
+requires-dist = ["mlx>=0.31.2", "numpy>=1.26.4", "tokenizers", "huggingface-hub", "scipy"]
+
 [dependency-groups]
+transcribe2 = [
+    "mlx-audio==0.6.11; platform_system == 'Darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+]
 dev = [
     "huggingface-hub==0.36.2",
     "numpy>=2.1,<3",
@@ -131,6 +143,7 @@ venvPath = "."
 venv = ".venv"
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
+extraPaths = ["backend"]
 include = ["subforge"]
 exclude = [
     "**/__pycache__",

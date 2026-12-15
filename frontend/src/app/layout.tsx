@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import "./globals.css";
+import "./studio.css";
+import "./finish.css";
 
 export const metadata: Metadata = {
   title: "SubForge",

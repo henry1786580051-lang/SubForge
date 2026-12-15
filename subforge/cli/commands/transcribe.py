@@ -170,14 +170,20 @@ def run(args: Namespace, config: dict) -> int:
             from subforge.core.asr.speech_gap_repair import coverage_issue_message
 
             recovery_path = Path(output_path).with_stem(Path(output_path).stem + "_recovery")
-            asr_data.save(save_path=str(recovery_path))
+            if recovery_path.suffix == ".srt":
+                recovery_path = asr_data.save_new_srt(recovery_path)
+            else:
+                asr_data.save(save_path=str(recovery_path))
             message = coverage_issue_message(asr_data.coverage_issues) + f" {recovery_path}"
             if progress:
                 progress.fail(message)
             else:
                 output.error(message)
             return EXIT.RUNTIME_ERROR
-        asr_data.save(save_path=output_path)
+        if Path(output_path).suffix == ".srt" and (not args.output or Path(args.output).is_dir()):
+            output_path = str(asr_data.save_new_srt(Path(output_path)))
+        else:
+            asr_data.save(save_path=output_path)
 
         if progress:
             n = len(asr_data.segments)

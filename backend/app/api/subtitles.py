@@ -1,5 +1,6 @@
 import math
 import re
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
@@ -7,10 +8,15 @@ from fastapi.responses import Response
 from pydantic import BaseModel, field_validator
 
 from app.security import validate_path
-from subforge.core.utils.atomic_write import atomic_write_srt, atomic_write_text, encode_srt_text
+from app.services.ass_document import events, patch_ass
+from subforge.core.asr.asr_data import ASRData
+from subforge.core.utils.atomic_write import (
+    atomic_write_bytes,
+    atomic_write_srt,
+    atomic_write_text,
+    encode_srt_text,
+)
 from subforge.core.utils.subtitle_parsing import parse_subtitle_text
-
-_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
 
 router = APIRouter()
 
@@ -101,8 +107,9 @@ def _normalize_segment_timing(
     min_duration_ms: int = 1,
     *,
     strict_timestamps: bool = False,
+    preserve_layout: bool = False,
 ) -> list[dict]:
-    """Return copied segments with sorted, non-overlapping timestamps."""
+    """Canonicalize timestamps. Only delivery exports resolve overlaps."""
     normalized = []
     for order, seg in enumerate(segments):
         item = dict(seg)
@@ -115,27 +122,28 @@ def _normalize_segment_timing(
         item["_end_ms"] = end_ms
         normalized.append(item)
 
-    normalized.sort(key=lambda s: (s["_start_ms"], s["_end_ms"], s["_order"]))
-    min_duration_ms = max(0, min_duration_ms)
+    if not preserve_layout:
+        normalized.sort(key=lambda s: (s["_start_ms"], s["_end_ms"], s["_order"]))
+        min_duration_ms = max(0, min_duration_ms)
 
-    for i in range(1, len(normalized)):
-        prev = normalized[i - 1]
-        curr = normalized[i]
-        if prev["_end_ms"] <= curr["_start_ms"]:
-            continue
+        for i in range(1, len(normalized)):
+            prev = normalized[i - 1]
+            curr = normalized[i]
+            if prev["_end_ms"] <= curr["_start_ms"]:
+                continue
 
-        prev_min_end = prev["_start_ms"] + min_duration_ms
-        curr_max_start = curr["_end_ms"] - min_duration_ms
-        if prev_min_end <= curr_max_start:
-            split = (prev["_end_ms"] + curr["_start_ms"]) // 2
-            split = max(prev_min_end, min(split, curr_max_start))
-        else:
-            split = max(prev["_start_ms"], min(curr["_start_ms"], curr["_end_ms"]))
+            prev_min_end = prev["_start_ms"] + min_duration_ms
+            curr_max_start = curr["_end_ms"] - min_duration_ms
+            if prev_min_end <= curr_max_start:
+                split = (prev["_end_ms"] + curr["_start_ms"]) // 2
+                split = max(prev_min_end, min(split, curr_max_start))
+            else:
+                split = max(prev["_start_ms"], min(curr["_start_ms"], curr["_end_ms"]))
 
-        prev["_end_ms"] = min(prev["_end_ms"], split)
-        curr["_start_ms"] = max(curr["_start_ms"], split)
-        if curr["_end_ms"] < curr["_start_ms"]:
-            curr["_end_ms"] = curr["_start_ms"]
+            prev["_end_ms"] = min(prev["_end_ms"], split)
+            curr["_start_ms"] = max(curr["_start_ms"], split)
+            if curr["_end_ms"] < curr["_start_ms"]:
+                curr["_end_ms"] = curr["_start_ms"]
 
     result = []
     for item in normalized:
@@ -171,21 +179,18 @@ async def load_subtitle(path: str = Query(..., description="Subtitle file path")
 
     suffix = file_path.suffix.lower()
 
-    try:
-        content = file_path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        content = file_path.read_text(encoding="gbk")
-
     if suffix == ".srt":
-        segments = parse_srt(content)
-    elif suffix == ".vtt":
-        segments = parse_vtt(content)
-    elif suffix == ".ass":
-        segments = parse_ass(content)
+        segments = _editor_rows(ASRData.from_subtitle_file(str(file_path)))
+    elif suffix in (".ass", ".vtt"):
+        try:
+            content = file_path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            content = file_path.read_text(encoding="gbk")
+        segments = parse_ass(content) if suffix == ".ass" else parse_vtt(content)
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported format: {suffix}")
 
-    segments = _normalize_segment_timing(segments)
+    segments = _normalize_segment_timing(segments, preserve_layout=True)
     return {
         "file_path": str(file_path),
         "format": suffix.lstrip("."),
@@ -330,24 +335,10 @@ async def save_subtitle(req: SaveRequest):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Original file not found")
 
-    suffix = file_path.suffix.lower()
-    try:
-        segments = _normalize_segment_timing(req.segments, strict_timestamps=True)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    if suffix == ".srt":
-        content = segments_to_srt(segments)
-    elif suffix == ".vtt":
-        content = segments_to_vtt(segments)
-    elif suffix == ".ass":
-        content = segments_to_ass(segments)
-    else:
-        raise HTTPException(status_code=400, detail=f"Unsupported format: {suffix}")
-
     # Uploaded sources belong to an ephemeral session; a successful save must
     # survive session cleanup. Native-opened documents retain save-in-place.
     from app.api.files import UPLOAD_ROOT
+    original = file_path
     if file_path.is_relative_to(UPLOAD_ROOT.resolve()):
         import uuid
 
@@ -356,15 +347,88 @@ async def save_subtitle(req: SaveRequest):
         directory.mkdir(parents=True, exist_ok=False)
         file_path = directory / file_path.name
 
+    write_edited_subtitle(file_path, req.segments, source=original)
+    return {"status": "ok", "file_path": str(file_path), "count": len(req.segments)}
+
+
+def write_edited_subtitle(file_path: Path, rows: list[dict], *, source: Path | None = None) -> None:
+    """Serialize working copies identically for Save and the native Save As panel."""
+    suffix = file_path.suffix.lower()
+    source = source or file_path
+    matching_source = source.suffix.lower() == suffix and source.is_file() and source.stat().st_size > 0
+    try:
+        segments = _normalize_segment_timing(rows, strict_timestamps=True, preserve_layout=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    previous = None
+    speech, duration = [], None
+    if suffix == ".srt" and matching_source:
+        previous = ASRData.from_subtitle_file(str(source))
+        speech, duration = ASRData.load_timing_metadata(str(source))
+
+    # Updating a translation must not introduce previously hidden speaker
+    # labels into the visible output. Keep explicit role edits in the SRT.
+    hidden = {
+        (cue.start_time, cue.end_time, cue.text.strip()): cue.speaker_id
+        for cue in previous.segments if cue.speaker_id and cue.hidden_speaker
+    } if previous else {}
+    hidden_roles = {}
+    for segment in segments:
+        speaker = segment.get("speaker")
+        key = (_timestamp_to_ms(segment["start"]), _timestamp_to_ms(segment["end"]),
+               str(segment.get("text") or "").strip())
+        if speaker and hidden.get(key) == speaker:
+            hidden_roles[key] = speaker
+            continue
+        if speaker and re.fullmatch(r"Speaker \d+|说话人\d+|Navigation", str(speaker)):
+            field = "translated" if segment.get("translated") else "text"
+            segment[field] = f"[{speaker}] {segment.get(field) or ''}"
+
     if suffix == ".srt":
+        content = segments_to_srt(segments)
+    elif suffix == ".vtt":
+        content = segments_to_vtt(segments)
+    elif suffix == ".ass":
+        if matching_source:
+            try:
+                encoded = patch_ass(source, segments, _segment_display_text, _timestamp_to_ms, _time_to_ass)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            atomic_write_bytes(file_path, encoded)
+            return
+        content = segments_to_ass(segments)
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported format: {suffix}")
+
+    if suffix == ".srt":
+        edited = ASRData.from_srt(content)
+        if len(edited.segments) != len(segments):
+            raise HTTPException(422, "存在无法完整保存的字幕，请检查空白条目和时间格式。")
+        if previous:
+            for cue in edited.segments:
+                if not cue.speaker_id:
+                    cue.speaker_id = hidden_roles.get((cue.start_time, cue.end_time, cue.text.strip()), "")
+            edited.inherit_unchanged_timing(previous)
         atomic_write_srt(file_path, content)
+        edited.save_word_timeline(str(file_path))
+        if matching_source and (speech or duration):
+            edited.save_timing_metadata(str(file_path), speech, duration)
     else:
         atomic_write_text(file_path, content)
-    return {"status": "ok", "file_path": str(file_path), "count": len(segments)}
+
+
+def _validate_text_lines(segments: list[dict]) -> None:
+    for number, row in enumerate(segments, 1):
+        for field in ("text", "translated"):
+            value = str(row.get(field) or "").replace("\r\n", "\n").replace("\r", "\n")
+            if value and any(not line.strip() for line in value.split("\n")):
+                raise HTTPException(422, f"第 {number} 条含有空白行，请删去空行或拆为两条字幕后保存。")
 
 
 def segments_to_srt(segments: list[dict]) -> str:
     """Convert segments to SRT format."""
+    _validate_text_lines(segments)
     lines = []
     for i, seg in enumerate(segments, 1):
         start = seg.get("start", "00:00:00.000").replace(".", ",")
@@ -376,6 +440,7 @@ def segments_to_srt(segments: list[dict]) -> str:
 
 def segments_to_vtt(segments: list[dict]) -> str:
     """Convert segments to WebVTT format."""
+    _validate_text_lines(segments)
     lines = ["WEBVTT", ""]
     for i, seg in enumerate(segments, 1):
         start = seg.get("start", "00:00:00.000")
@@ -444,9 +509,10 @@ def segments_to_json(segments: list[dict]) -> str:
 
 def parse_srt(content: str) -> list[dict]:
     """Parse SRT format into segments."""
-    from subforge.core.asr.asr_data import ASRData
+    return _editor_rows(ASRData.from_srt(content))
 
-    asr_data = ASRData.from_srt(content)
+
+def _editor_rows(asr_data: ASRData) -> list[dict]:
     return [
         {
             "id": idx,
@@ -499,48 +565,11 @@ def parse_vtt(content: str) -> list[dict]:
 
 
 def parse_ass(content: str) -> list[dict]:
-    """Parse ASS format into segments."""
-    segments = []
-    idx = 0
-    in_events = False
-    format_fields = []
-
-    for line in content.split("\n"):
-        line = line.strip()
-
-        if line == "[Events]":
-            in_events = True
-            continue
-
-        if line.startswith("[") and in_events:
-            break
-
-        if in_events and line.startswith("Format:"):
-            format_fields = [f.strip() for f in line[7:].split(",")]
-            continue
-
-        if in_events and line.startswith("Dialogue:"):
-            parts = line[9:].strip().split(",", len(format_fields) - 1)
-            if len(parts) >= len(format_fields):
-                start_idx = format_fields.index("Start") if "Start" in format_fields else 1
-                end_idx = format_fields.index("End") if "End" in format_fields else 2
-                text_idx = format_fields.index("Text") if "Text" in format_fields else -1
-
-                idx += 1
-                text = parts[text_idx] if text_idx >= 0 else ""
-                text = _ASS_TAG_RE.sub("", text).replace("\\N", "\n")
-                text, translated, speaker = parse_subtitle_text(text)
-
-                segments.append({
-                    "id": idx,
-                    "start": parts[start_idx],
-                    "end": parts[end_idx],
-                    "text": text,
-                    "translated": translated,
-                    "speaker": speaker,
-                })
-
-    return segments
+    """Parse ASS dialogue without changing event order or overlapping layers."""
+    try:
+        return [event.row(n) for n, event in enumerate(events(content.splitlines()), 1)]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 # Populate format map after all converters are defined

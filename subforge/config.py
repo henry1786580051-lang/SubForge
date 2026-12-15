@@ -63,6 +63,7 @@ LOG_PATH = APPDATA_PATH / "logs"
 LLM_LOG_FILE = LOG_PATH / "llm_requests.jsonl"
 SETTINGS_PATH = APPDATA_PATH / "settings.json"
 CACHE_PATH = APPDATA_PATH / "cache"
+SUBTITLE_METADATA_PATH = APPDATA_PATH / "SubtitleMetadata"
 MODEL_PATH = APPDATA_PATH / "models"
 
 FASTER_WHISPER_PATH = BIN_PATH / "Faster-Whisper-XXL"

@@ -2724,8 +2724,8 @@ class TestValidateLLmResponse:
             "",
         )
 
-        assert hint["canonical"] == "GRMN GR Corolla"
-        assert "GRMN GR Corolla" in hint["normalized_source"]
+        assert hint["canonical"] == "GRMN Corolla"
+        assert "GRMN Corolla" in hint["normalized_source"]
 
     @pytest.mark.parametrize(
         ("source", "translation", "valid"),
@@ -2876,7 +2876,7 @@ class TestValidateLLmResponse:
     @pytest.mark.parametrize(
         ("source", "canonical"),
         [
-            ("The Lexus LMXX Grimina has this engine.", "Lexus LBX Morizo RR"),
+            ("The Lexus LMXX Grimina has this engine.", "Lexus LBX MORIZO RR"),
             ("It has a Marizzo-style spoiler.", "Morizo"),
         ],
     )
@@ -2902,21 +2902,21 @@ class TestValidateLLmResponse:
             hint,
         )
 
-        assert "Lexus LBX Morizo RR" in error
+        assert "Lexus LBX MORIZO RR" in error
 
     def test_alignment_repair_validates_confirmed_normalized_source(self, monkeypatch):
         translator = _make_translator()
         translator.model = "deepseek-v4-flash"
         monkeypatch.setattr(
             "subforge.core.translate.llm_translator.call_llm",
-            lambda **_kwargs: _text_response("雷克萨斯LBX Morizo RR也搭载这台发动机"),
+            lambda **_kwargs: _text_response("雷克萨斯LBX MORIZO RR也搭载这台发动机"),
         )
 
         translated = translator._translate_alignment_item(
             "The Lexus LMXX Grimina has this engine as well.",
         )
 
-        assert translated == "雷克萨斯LBX Morizo RR也搭载这台发动机"
+        assert translated == "雷克萨斯LBX MORIZO RR也搭载这台发动机"
 
     def test_alignment_asr_hint_uses_repeated_elantra_n_to_correct_one_off_m(self):
         translator = _make_translator()

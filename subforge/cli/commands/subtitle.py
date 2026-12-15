@@ -45,14 +45,40 @@ def _resolve_target_language(code: str):
     return None
 
 
-def run(args: Namespace, config: dict) -> int:
-    input_path = Path(args.input)
+def _validate_source(input_path: Path) -> int | None:
     if not input_path.exists():
         output.error(f"Input file not found: {input_path}")
         return EXIT.FILE_NOT_FOUND
 
     from subforge.cli.validators import validate_subtitle_input
-    err = validate_subtitle_input(input_path)
+    return validate_subtitle_input(input_path)
+
+
+def _output_path(args: Namespace, input_path: Path, out_fmt: str, suffix: str) -> str:
+    # Build output path
+    if args.output:
+        out = Path(args.output)
+        if out.is_dir() or str(args.output).endswith("/"):
+            out.mkdir(parents=True, exist_ok=True)
+            output_path = str(out / f"{input_path.stem}{suffix}.{out_fmt}")
+        else:
+            # If -o has no extension, auto-append from --format
+            if not out.suffix:
+                output_path = f"{args.output}.{out_fmt}"
+            else:
+                output_path = args.output
+                ext = out.suffix.lstrip(".")
+                if ext != out_fmt and out_fmt != "srt":
+                    output.warn(f"--format {out_fmt} ignored; output format determined by -o extension (.{ext})")
+    else:
+        output_path = str(input_path.with_stem(input_path.stem + suffix).with_suffix(f".{out_fmt}"))
+
+    return str(output_path)
+
+
+def run(args: Namespace, config: dict) -> int:
+    input_path = Path(args.input)
+    err = _validate_source(input_path)
     if err is not None:
         return err
 
@@ -118,25 +144,8 @@ def run(args: Namespace, config: dict) -> int:
     verbose = getattr(args, "verbose", False)
     quiet = getattr(args, "quiet", False)
 
-    # Build output path
-    if args.output:
-        out = Path(args.output)
-        if out.is_dir() or str(args.output).endswith("/"):
-            out.mkdir(parents=True, exist_ok=True)
-            suffix = f"_{target_lang_code}" if need_translate else "_optimized"
-            output_path = str(out / f"{input_path.stem}{suffix}.{out_fmt}")
-        else:
-            # If -o has no extension, auto-append from --format
-            if not out.suffix:
-                output_path = f"{args.output}.{out_fmt}"
-            else:
-                output_path = args.output
-                ext = out.suffix.lstrip(".")
-                if ext != out_fmt and out_fmt != "srt":
-                    output.warn(f"--format {out_fmt} ignored; output format determined by -o extension (.{ext})")
-    else:
-        suffix = f"_{target_lang_code}" if need_translate else "_optimized"
-        output_path = str(input_path.with_stem(input_path.stem + suffix).with_suffix(f".{out_fmt}"))
+    suffix = f"_{target_lang_code}" if need_translate else "_optimized"
+    output_path = _output_path(args, input_path, out_fmt, suffix)
 
     # Validate output format
     from subforge.cli.validators import validate_output_format
@@ -245,6 +254,9 @@ def run(args: Namespace, config: dict) -> int:
 
         # 3. Translate
         if need_translate:
+            from subforge.core.split.presentation import prepare_opening_presentations
+
+            asr_data = prepare_opening_presentations(asr_data, soft_max_words=max_english)
             if progress:
                 progress.update(60, f"Translating to {target_lang_code}...")
 
@@ -263,7 +275,7 @@ def run(args: Namespace, config: dict) -> int:
                 build_translation_context,
             )
             from subforge.core.translate.factory import TranslatorFactory
-            from subforge.core.translate.types import TranslatorType
+            from subforge.core.translate.types import TargetLanguage, TranslatorType
 
             type_map = {"llm": TranslatorType.OPENAI, "bing": TranslatorType.BING, "google": TranslatorType.GOOGLE}
             translator_type = type_map.get(translator_service, TranslatorType.OPENAI)
@@ -301,15 +313,25 @@ def run(args: Namespace, config: dict) -> int:
             )
             asr_data = translator.translate_subtitle(asr_data)
             validate_bilingual_result(asr_data, source_lock)
-            asr_data.replace_chinese_translation_punctuation()
+            if runtime_settings.replace_chinese_punctuation and target_language in {
+                TargetLanguage.SIMPLIFIED_CHINESE, TargetLanguage.TRADITIONAL_CHINESE, TargetLanguage.CANTONESE,
+            }:
+                asr_data.replace_chinese_translation_punctuation()
             validate_bilingual_result(asr_data)
+            review = getattr(translator, "structure_review", {})
+            if isinstance(review, dict) and review.get("unresolved_boundaries"):
+                indices = ", ".join(map(str, review["unresolved_boundaries"]))
+                output.warn(f"Review subtitle boundaries after cues {indices}")
 
         asr_data.extend_sentence_tails_conservatively()
 
         # 4. Save
         from subforge.cli.validators import resolve_layout
         layout = resolve_layout(layout_str)
-        asr_data.save(save_path=output_path, layout=layout, speaker_style="none")
+        if Path(output_path).suffix == ".srt" and (not args.output or Path(args.output).is_dir()):
+            output_path = str(asr_data.save_new_srt(Path(output_path), layout=layout, speaker_style="none"))
+        else:
+            asr_data.save(save_path=output_path, layout=layout, speaker_style="none")
 
         if progress:
             n = len(asr_data.segments)

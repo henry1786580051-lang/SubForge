@@ -401,13 +401,9 @@ def grid_search(video_paths: List[str]):
 
 
 def _get_default_videos() -> List[str]:
-    """Get default benchmark videos from env or fallback."""
+    """Read benchmark inputs from the local environment."""
     env_videos = os.environ.get("VAD_BENCHMARK_VIDEOS", "")
-    if env_videos:
-        return [v.strip() for v in env_videos.split(",") if v.strip()]
-    return [
-        "/Users/guwenhan/Desktop/YouTube/2026 Lexus ES 350h Hybrid Premium FWD - POV First Driving Impressions.mp4",
-    ]
+    return [v.strip() for v in env_videos.split(",") if v.strip()]
 
 
 def main():

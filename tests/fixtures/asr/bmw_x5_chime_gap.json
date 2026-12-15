@@ -1,0 +1,1083 @@
+{
+  "start": 10.52,
+  "end": 18.18,
+  "segments": [
+    {
+      "id": 1,
+      "seek": 0,
+      "start": 7.479999999999999,
+      "end": 10.52,
+      "text": " So completely different from what we're used to. I'm going to start this because it's quite hot.",
+      "tokens": [
+        50632,
+        407,
+        2584,
+        819,
+        490,
+        437,
+        321,
+        434,
+        1143,
+        281,
+        13,
+        286,
+        478,
+        516,
+        281,
+        722,
+        341,
+        570,
+        309,
+        311,
+        1596,
+        2368,
+        13,
+        50903
+      ],
+      "temperature": 0.0,
+      "avg_logprob": -0.09493196357801123,
+      "compression_ratio": 1.5537190082644627,
+      "no_speech_prob": 0.35457444190979004,
+      "words": [
+        {
+          "word": " So",
+          "start": 7.479999999999999,
+          "end": 7.799999999999999,
+          "probability": 0.7724609375
+        },
+        {
+          "word": " completely",
+          "start": 7.799999999999999,
+          "end": 8.12,
+          "probability": 0.50439453125
+        },
+        {
+          "word": " different",
+          "start": 8.12,
+          "end": 8.52,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " from",
+          "start": 8.52,
+          "end": 8.74,
+          "probability": 0.99609375
+        },
+        {
+          "word": " what",
+          "start": 8.74,
+          "end": 8.86,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " we're",
+          "start": 8.86,
+          "end": 9.02,
+          "probability": 0.9970703125
+        },
+        {
+          "word": " used",
+          "start": 9.02,
+          "end": 9.12,
+          "probability": 0.9990234375
+        },
+        {
+          "word": " to.",
+          "start": 9.12,
+          "end": 9.26,
+          "probability": 0.9990234375
+        },
+        {
+          "word": " I'm",
+          "start": 9.3,
+          "end": 9.38,
+          "probability": 0.998046875
+        },
+        {
+          "word": " going",
+          "start": 9.38,
+          "end": 9.42,
+          "probability": 0.88525390625
+        },
+        {
+          "word": " to",
+          "start": 9.42,
+          "end": 9.48,
+          "probability": 0.9990234375
+        },
+        {
+          "word": " start",
+          "start": 9.48,
+          "end": 9.66,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " this",
+          "start": 9.66,
+          "end": 9.8,
+          "probability": 0.99853515625
+        },
+        {
+          "word": " because",
+          "start": 9.8,
+          "end": 9.96,
+          "probability": 0.8427734375
+        },
+        {
+          "word": " it's",
+          "start": 9.96,
+          "end": 10.12,
+          "probability": 0.9990234375
+        },
+        {
+          "word": " quite",
+          "start": 10.12,
+          "end": 10.26,
+          "probability": 0.998046875
+        },
+        {
+          "word": " hot.",
+          "start": 10.26,
+          "end": 10.52,
+          "probability": 0.99853515625
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "seek": 0,
+      "start": 18.18,
+      "end": 21.86,
+      "text": " Does it just chime forever until you put your seatbelt on? I guess so. It's a new chime though.",
+      "tokens": [
+        51281,
+        4402,
+        309,
+        445,
+        40921,
+        5680,
+        1826,
+        291,
+        829,
+        428,
+        6121,
+        42593,
+        322,
+        30,
+        286,
+        2041,
+        370,
+        13,
+        467,
+        311,
+        257,
+        777,
+        40921,
+        1673,
+        13,
+        51461
+      ],
+      "temperature": 0.0,
+      "avg_logprob": -0.09493196357801123,
+      "compression_ratio": 1.5537190082644627,
+      "no_speech_prob": 0.35457444190979004,
+      "words": [
+        {
+          "word": " Does",
+          "start": 18.18,
+          "end": 18.5,
+          "probability": 0.9794921875
+        },
+        {
+          "word": " it",
+          "start": 18.5,
+          "end": 18.68,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " just",
+          "start": 18.68,
+          "end": 18.78,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " chime",
+          "start": 18.78,
+          "end": 19.02,
+          "probability": 0.99462890625
+        },
+        {
+          "word": " forever",
+          "start": 19.02,
+          "end": 19.3,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " until",
+          "start": 19.3,
+          "end": 19.6,
+          "probability": 0.9970703125
+        },
+        {
+          "word": " you",
+          "start": 19.6,
+          "end": 19.76,
+          "probability": 1.0
+        },
+        {
+          "word": " put",
+          "start": 19.76,
+          "end": 19.84,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " your",
+          "start": 19.84,
+          "end": 19.98,
+          "probability": 1.0
+        },
+        {
+          "word": " seatbelt",
+          "start": 19.98,
+          "end": 20.22,
+          "probability": 0.95947265625
+        },
+        {
+          "word": " on?",
+          "start": 20.22,
+          "end": 20.4,
+          "probability": 0.9970703125
+        },
+        {
+          "word": " I",
+          "start": 20.48,
+          "end": 20.54,
+          "probability": 0.95751953125
+        },
+        {
+          "word": " guess",
+          "start": 20.54,
+          "end": 20.78,
+          "probability": 0.97021484375
+        },
+        {
+          "word": " so.",
+          "start": 20.78,
+          "end": 21.0,
+          "probability": 0.9990234375
+        },
+        {
+          "word": " It's",
+          "start": 21.04,
+          "end": 21.22,
+          "probability": 1.0
+        },
+        {
+          "word": " a",
+          "start": 21.22,
+          "end": 21.26,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " new",
+          "start": 21.26,
+          "end": 21.44,
+          "probability": 0.99951171875
+        },
+        {
+          "word": " chime",
+          "start": 21.44,
+          "end": 21.7,
+          "probability": 0.97412109375
+        },
+        {
+          "word": " though.",
+          "start": 21.7,
+          "end": 21.86,
+          "probability": 0.7822265625
+        }
+      ]
+    }
+  ],
+  "contexts": [
+    [
+      8.52,
+      20.18,
+      {
+        "text": " from what we're used to. I'm going to start this because it's quite hot. Does it just chime forever until you put your seat?",
+        "segments": [
+          {
+            "start": 0.0,
+            "end": 2.02,
+            "text": " from what we're used to. I'm going to start this because it's quite hot.",
+            "avg_logprob": -0.2641214098249163,
+            "compression_ratio": 1.180952380952381,
+            "no_speech_prob": 0.3576197326183319,
+            "words": [
+              {
+                "word": " from",
+                "start": 0.0,
+                "end": 0.2
+              },
+              {
+                "word": " what",
+                "start": 0.2,
+                "end": 0.34
+              },
+              {
+                "word": " we're",
+                "start": 0.34,
+                "end": 0.5
+              },
+              {
+                "word": " used",
+                "start": 0.5,
+                "end": 0.58
+              },
+              {
+                "word": " to.",
+                "start": 0.58,
+                "end": 0.74
+              },
+              {
+                "word": " I'm",
+                "start": 0.8,
+                "end": 0.88
+              },
+              {
+                "word": " going",
+                "start": 0.88,
+                "end": 0.9
+              },
+              {
+                "word": " to",
+                "start": 0.9,
+                "end": 0.96
+              },
+              {
+                "word": " start",
+                "start": 0.96,
+                "end": 1.14
+              },
+              {
+                "word": " this",
+                "start": 1.14,
+                "end": 1.28
+              },
+              {
+                "word": " because",
+                "start": 1.28,
+                "end": 1.44
+              },
+              {
+                "word": " it's",
+                "start": 1.44,
+                "end": 1.6
+              },
+              {
+                "word": " quite",
+                "start": 1.6,
+                "end": 1.74
+              },
+              {
+                "word": " hot.",
+                "start": 1.74,
+                "end": 2.02
+              }
+            ]
+          },
+          {
+            "start": 9.74,
+            "end": 11.58,
+            "text": " Does it just chime forever until you put your seat?",
+            "avg_logprob": -0.2641214098249163,
+            "compression_ratio": 1.180952380952381,
+            "no_speech_prob": 0.3576197326183319,
+            "words": [
+              {
+                "word": " Does",
+                "start": 9.74,
+                "end": 10.02
+              },
+              {
+                "word": " it",
+                "start": 10.02,
+                "end": 10.16
+              },
+              {
+                "word": " just",
+                "start": 10.16,
+                "end": 10.24
+              },
+              {
+                "word": " chime",
+                "start": 10.24,
+                "end": 10.5
+              },
+              {
+                "word": " forever",
+                "start": 10.5,
+                "end": 10.78
+              },
+              {
+                "word": " until",
+                "start": 10.78,
+                "end": 11.12
+              },
+              {
+                "word": " you",
+                "start": 11.12,
+                "end": 11.24
+              },
+              {
+                "word": " put",
+                "start": 11.24,
+                "end": 11.32
+              },
+              {
+                "word": " your",
+                "start": 11.32,
+                "end": 11.46
+              },
+              {
+                "word": " seat?",
+                "start": 11.46,
+                "end": 11.58
+              }
+            ]
+          }
+        ],
+        "language": "en"
+      }
+    ],
+    [
+      0.0,
+      33.18,
+      {
+        "text": " no spokes on the side. You can see that this floats a little bit here, these button panels. So completely different from what we're used to. I'm going to start this because it's quite hot. Does it just chime forever until you put your seatbelt on? I guess so. It's a new chime though. What do you think of the sound? I don't know that I like it. Yeah, it's a little bit harsh. It's a little annoying too. Yeah. Shut up. Okay. I'm going to put my seatbelt on so it stops doing that. I think that's like a federal.",
+        "segments": [
+          {
+            "start": 0.0,
+            "end": 4.46,
+            "text": " no spokes on the side. You can see that this floats a little bit here, these button panels.",
+            "avg_logprob": -0.09341067712283829,
+            "compression_ratio": 1.5537190082644627,
+            "no_speech_prob": 0.3475519120693207,
+            "words": [
+              {
+                "word": " no",
+                "start": 0.0,
+                "end": 0.0
+              },
+              {
+                "word": " spokes",
+                "start": 0.0,
+                "end": 0.56
+              },
+              {
+                "word": " on",
+                "start": 0.56,
+                "end": 1.02
+              },
+              {
+                "word": " the",
+                "start": 1.02,
+                "end": 1.22
+              },
+              {
+                "word": " side.",
+                "start": 1.22,
+                "end": 1.58
+              },
+              {
+                "word": " You",
+                "start": 1.7,
+                "end": 1.8
+              },
+              {
+                "word": " can",
+                "start": 1.8,
+                "end": 1.88
+              },
+              {
+                "word": " see",
+                "start": 1.88,
+                "end": 2.08
+              },
+              {
+                "word": " that",
+                "start": 2.08,
+                "end": 2.18
+              },
+              {
+                "word": " this",
+                "start": 2.18,
+                "end": 2.32
+              },
+              {
+                "word": " floats",
+                "start": 2.32,
+                "end": 2.74
+              },
+              {
+                "word": " a",
+                "start": 2.74,
+                "end": 2.94
+              },
+              {
+                "word": " little",
+                "start": 2.94,
+                "end": 3.04
+              },
+              {
+                "word": " bit",
+                "start": 3.04,
+                "end": 3.2
+              },
+              {
+                "word": " here,",
+                "start": 3.2,
+                "end": 3.34
+              },
+              {
+                "word": " these",
+                "start": 3.38,
+                "end": 3.5
+              },
+              {
+                "word": " button",
+                "start": 3.5,
+                "end": 3.98
+              },
+              {
+                "word": " panels.",
+                "start": 3.98,
+                "end": 4.46
+              }
+            ]
+          },
+          {
+            "start": 7.479999999999999,
+            "end": 10.52,
+            "text": " So completely different from what we're used to. I'm going to start this because it's quite hot.",
+            "avg_logprob": -0.09341067712283829,
+            "compression_ratio": 1.5537190082644627,
+            "no_speech_prob": 0.3475519120693207,
+            "words": [
+              {
+                "word": " So",
+                "start": 7.479999999999999,
+                "end": 7.799999999999999
+              },
+              {
+                "word": " completely",
+                "start": 7.799999999999999,
+                "end": 8.12
+              },
+              {
+                "word": " different",
+                "start": 8.12,
+                "end": 8.52
+              },
+              {
+                "word": " from",
+                "start": 8.52,
+                "end": 8.74
+              },
+              {
+                "word": " what",
+                "start": 8.74,
+                "end": 8.86
+              },
+              {
+                "word": " we're",
+                "start": 8.86,
+                "end": 9.02
+              },
+              {
+                "word": " used",
+                "start": 9.02,
+                "end": 9.12
+              },
+              {
+                "word": " to.",
+                "start": 9.12,
+                "end": 9.26
+              },
+              {
+                "word": " I'm",
+                "start": 9.3,
+                "end": 9.38
+              },
+              {
+                "word": " going",
+                "start": 9.38,
+                "end": 9.42
+              },
+              {
+                "word": " to",
+                "start": 9.42,
+                "end": 9.48
+              },
+              {
+                "word": " start",
+                "start": 9.48,
+                "end": 9.66
+              },
+              {
+                "word": " this",
+                "start": 9.66,
+                "end": 9.8
+              },
+              {
+                "word": " because",
+                "start": 9.8,
+                "end": 9.96
+              },
+              {
+                "word": " it's",
+                "start": 9.96,
+                "end": 10.12
+              },
+              {
+                "word": " quite",
+                "start": 10.12,
+                "end": 10.26
+              },
+              {
+                "word": " hot.",
+                "start": 10.26,
+                "end": 10.52
+              }
+            ]
+          },
+          {
+            "start": 18.18,
+            "end": 21.86,
+            "text": " Does it just chime forever until you put your seatbelt on? I guess so. It's a new chime though.",
+            "avg_logprob": -0.09341067712283829,
+            "compression_ratio": 1.5537190082644627,
+            "no_speech_prob": 0.3475519120693207,
+            "words": [
+              {
+                "word": " Does",
+                "start": 18.18,
+                "end": 18.5
+              },
+              {
+                "word": " it",
+                "start": 18.5,
+                "end": 18.68
+              },
+              {
+                "word": " just",
+                "start": 18.68,
+                "end": 18.78
+              },
+              {
+                "word": " chime",
+                "start": 18.78,
+                "end": 19.02
+              },
+              {
+                "word": " forever",
+                "start": 19.02,
+                "end": 19.3
+              },
+              {
+                "word": " until",
+                "start": 19.3,
+                "end": 19.6
+              },
+              {
+                "word": " you",
+                "start": 19.6,
+                "end": 19.76
+              },
+              {
+                "word": " put",
+                "start": 19.76,
+                "end": 19.84
+              },
+              {
+                "word": " your",
+                "start": 19.84,
+                "end": 19.98
+              },
+              {
+                "word": " seatbelt",
+                "start": 19.98,
+                "end": 20.22
+              },
+              {
+                "word": " on?",
+                "start": 20.22,
+                "end": 20.4
+              },
+              {
+                "word": " I",
+                "start": 20.52,
+                "end": 20.54
+              },
+              {
+                "word": " guess",
+                "start": 20.54,
+                "end": 20.78
+              },
+              {
+                "word": " so.",
+                "start": 20.78,
+                "end": 21.0
+              },
+              {
+                "word": " It's",
+                "start": 21.04,
+                "end": 21.22
+              },
+              {
+                "word": " a",
+                "start": 21.22,
+                "end": 21.26
+              },
+              {
+                "word": " new",
+                "start": 21.26,
+                "end": 21.44
+              },
+              {
+                "word": " chime",
+                "start": 21.44,
+                "end": 21.7
+              },
+              {
+                "word": " though.",
+                "start": 21.7,
+                "end": 21.86
+              }
+            ]
+          },
+          {
+            "start": 21.9,
+            "end": 26.5,
+            "text": " What do you think of the sound? I don't know that I like it. Yeah, it's a little bit harsh.",
+            "avg_logprob": -0.09341067712283829,
+            "compression_ratio": 1.5537190082644627,
+            "no_speech_prob": 0.3475519120693207,
+            "words": [
+              {
+                "word": " What",
+                "start": 21.9,
+                "end": 21.98
+              },
+              {
+                "word": " do",
+                "start": 21.98,
+                "end": 22.04
+              },
+              {
+                "word": " you",
+                "start": 22.04,
+                "end": 22.04
+              },
+              {
+                "word": " think",
+                "start": 22.04,
+                "end": 22.16
+              },
+              {
+                "word": " of",
+                "start": 22.16,
+                "end": 22.24
+              },
+              {
+                "word": " the",
+                "start": 22.24,
+                "end": 22.32
+              },
+              {
+                "word": " sound?",
+                "start": 22.32,
+                "end": 22.58
+              },
+              {
+                "word": " I",
+                "start": 23.6,
+                "end": 23.92
+              },
+              {
+                "word": " don't",
+                "start": 23.92,
+                "end": 24.1
+              },
+              {
+                "word": " know",
+                "start": 24.1,
+                "end": 24.2
+              },
+              {
+                "word": " that",
+                "start": 24.2,
+                "end": 24.32
+              },
+              {
+                "word": " I",
+                "start": 24.32,
+                "end": 24.42
+              },
+              {
+                "word": " like",
+                "start": 24.42,
+                "end": 24.66
+              },
+              {
+                "word": " it.",
+                "start": 24.66,
+                "end": 24.84
+              },
+              {
+                "word": " Yeah,",
+                "start": 24.9,
+                "end": 25.08
+              },
+              {
+                "word": " it's",
+                "start": 25.1,
+                "end": 25.3
+              },
+              {
+                "word": " a",
+                "start": 25.3,
+                "end": 25.76
+              },
+              {
+                "word": " little",
+                "start": 25.76,
+                "end": 26.08
+              },
+              {
+                "word": " bit",
+                "start": 26.08,
+                "end": 26.2
+              },
+              {
+                "word": " harsh.",
+                "start": 26.2,
+                "end": 26.5
+              }
+            ]
+          },
+          {
+            "start": 26.5,
+            "end": 27.62,
+            "text": " It's a little annoying too.",
+            "avg_logprob": -0.39592742919921875,
+            "compression_ratio": 1.2272727272727273,
+            "no_speech_prob": 0.2827577590942383,
+            "words": [
+              {
+                "word": " It's",
+                "start": 26.5,
+                "end": 26.9
+              },
+              {
+                "word": " a",
+                "start": 26.9,
+                "end": 26.94
+              },
+              {
+                "word": " little",
+                "start": 26.94,
+                "end": 27.0
+              },
+              {
+                "word": " annoying",
+                "start": 27.0,
+                "end": 27.32
+              },
+              {
+                "word": " too.",
+                "start": 27.32,
+                "end": 27.62
+              }
+            ]
+          },
+          {
+            "start": 27.68,
+            "end": 27.92,
+            "text": " Yeah.",
+            "avg_logprob": -0.39592742919921875,
+            "compression_ratio": 1.2272727272727273,
+            "no_speech_prob": 0.2827577590942383,
+            "words": [
+              {
+                "word": " Yeah.",
+                "start": 27.68,
+                "end": 27.92
+              }
+            ]
+          },
+          {
+            "start": 27.94,
+            "end": 28.42,
+            "text": " Shut up.",
+            "avg_logprob": -0.39592742919921875,
+            "compression_ratio": 1.2272727272727273,
+            "no_speech_prob": 0.2827577590942383,
+            "words": [
+              {
+                "word": " Shut",
+                "start": 27.94,
+                "end": 28.16
+              },
+              {
+                "word": " up.",
+                "start": 28.16,
+                "end": 28.42
+              }
+            ]
+          },
+          {
+            "start": 28.56,
+            "end": 29.0,
+            "text": " Okay.",
+            "avg_logprob": -0.39592742919921875,
+            "compression_ratio": 1.2272727272727273,
+            "no_speech_prob": 0.2827577590942383,
+            "words": [
+              {
+                "word": " Okay.",
+                "start": 28.56,
+                "end": 29.0
+              }
+            ]
+          },
+          {
+            "start": 29.08,
+            "end": 31.6,
+            "text": " I'm going to put my seatbelt on so it stops doing that.",
+            "avg_logprob": -0.39592742919921875,
+            "compression_ratio": 1.2272727272727273,
+            "no_speech_prob": 0.2827577590942383,
+            "words": [
+              {
+                "word": " I'm",
+                "start": 29.08,
+                "end": 29.52
+              },
+              {
+                "word": " going",
+                "start": 29.52,
+                "end": 29.52
+              },
+              {
+                "word": " to",
+                "start": 29.52,
+                "end": 29.6
+              },
+              {
+                "word": " put",
+                "start": 29.6,
+                "end": 29.68
+              },
+              {
+                "word": " my",
+                "start": 29.68,
+                "end": 29.82
+              },
+              {
+                "word": " seatbelt",
+                "start": 29.82,
+                "end": 30.1
+              },
+              {
+                "word": " on",
+                "start": 30.1,
+                "end": 30.26
+              },
+              {
+                "word": " so",
+                "start": 30.26,
+                "end": 30.42
+              },
+              {
+                "word": " it",
+                "start": 30.42,
+                "end": 30.56
+              },
+              {
+                "word": " stops",
+                "start": 30.56,
+                "end": 30.92
+              },
+              {
+                "word": " doing",
+                "start": 30.92,
+                "end": 31.32
+              },
+              {
+                "word": " that.",
+                "start": 31.32,
+                "end": 31.6
+              }
+            ]
+          },
+          {
+            "start": 31.68,
+            "end": 32.98,
+            "text": " I think that's like a federal.",
+            "avg_logprob": -0.39592742919921875,
+            "compression_ratio": 1.2272727272727273,
+            "no_speech_prob": 0.2827577590942383,
+            "words": [
+              {
+                "word": " I",
+                "start": 31.68,
+                "end": 32.08
+              },
+              {
+                "word": " think",
+                "start": 32.08,
+                "end": 32.32
+              },
+              {
+                "word": " that's",
+                "start": 32.32,
+                "end": 32.54
+              },
+              {
+                "word": " like",
+                "start": 32.54,
+                "end": 32.64
+              },
+              {
+                "word": " a",
+                "start": 32.64,
+                "end": 32.74
+              },
+              {
+                "word": " federal.",
+                "start": 32.74,
+                "end": 32.98
+              }
+            ]
+          }
+        ],
+        "language": "en"
+      }
+    ]
+  ],
+  "secondary_vad_ms": [
+    [
+      128,
+      320
+    ]
+  ],
+  "confirmed": {
+    "start": 10.92,
+    "end": 18.1,
+    "reason": "dual_context_and_independent_vad",
+    "context_decodes": 2,
+    "secondary_speech_seconds": 0.192
+  },
+  "source": "BMW X5 vehicle-chime window; actual local MLX/Silero outputs, source offset 559s"
+}

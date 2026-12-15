@@ -145,7 +145,7 @@ def main() -> int:
 
     waveform, sample_rate = sf.read(args.audio, dtype="float32", always_2d=False)
     if waveform.ndim != 1:
-        waveform = np.mean(waveform, axis=1, dtype=np.float32)
+        waveform = np.asarray(waveform.mean(axis=1, dtype=np.float32))
     extractor = EmbeddingExtractor(args.model, args.device)
     if sample_rate != extractor.sample_rate:
         raise ValueError("AMI audio must use the embedding model sample rate")

@@ -43,6 +43,18 @@ it("routes import from settings and keeps the inspector disabled on import", () 
   expect(useUiStore.getState().inspectorOpen).toBe(true);
 });
 
+it("opens subtitle options on demand independently of the transcription inspector", () => {
+  useAppStore.setState({ activeView: "workflow", step: "subtitle" });
+  expect(desktopState().inspector_open).toBe(false);
+  handleDesktopCommand("inspector", vi.fn());
+  expect(useUiStore.getState().subtitleInspector).toBe("processing");
+  useUiStore.getState().setSubtitleInspector("review");
+  handleDesktopCommand("inspector", vi.fn());
+  expect(desktopState().inspector_open).toBe(false);
+  useAppStore.getState().setStep("transcribe");
+  expect(desktopState().inspector_open).toBe(true);
+});
+
 it("synchronizes native navigation without opening files or losing the document", () => {
   useAppStore.setState({ subtitleFile: "/demo.srt", activeView: "settings" });
   for (const step of ["import", "transcribe", "subtitle"] as const) {

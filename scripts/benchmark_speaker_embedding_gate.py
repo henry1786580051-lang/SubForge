@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -113,7 +114,7 @@ def _centroids(
     data: ASRData,
     waveform: np.ndarray,
     sample_rate: int,
-    extractor: EmbeddingExtractor,
+    extractor: Callable[[np.ndarray], np.ndarray],
 ) -> dict[str, np.ndarray]:
     candidates: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for start, end, label in _runs(data):
@@ -155,7 +156,7 @@ def main() -> int:
     baseline = _load_srt(args.baseline)
     waveform, sample_rate = sf.read(args.audio, dtype="float32", always_2d=False)
     if waveform.ndim != 1:
-        waveform = np.mean(waveform, axis=1, dtype=np.float32)
+        waveform = np.asarray(waveform.mean(axis=1, dtype=np.float32))
     extractor = EmbeddingExtractor(args.model, args.device)
     if sample_rate != extractor.sample_rate:
         raise ValueError(

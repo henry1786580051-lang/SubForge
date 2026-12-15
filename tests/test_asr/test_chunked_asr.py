@@ -474,9 +474,17 @@ class TestErrorHandling:
     def test_coverage_failure_retries_only_the_failed_chunk_at_smaller_sizes(self):
         audio_input = create_test_audio_file(25)
         try:
+            offsets = []
+            class ReviewedASR(CoverageRetryMockASR):
+                def __init__(self, *args, review_audio_path, review_offset_ms, **kwargs):
+                    assert review_audio_path == audio_input
+                    offsets.append(review_offset_ms)
+                    super().__init__(*args, **kwargs)
+
             CoverageRetryMockASR.run_durations = []
             chunked = ChunkedASR(
-                asr_class=CoverageRetryMockASR,
+                asr_class=ReviewedASR,
+                asr_kwargs={"review_audio_path": audio_input, "review_offset_ms": 1000},
                 audio_path=audio_input,
                 chunk_length=20,
                 chunk_overlap=2,
@@ -488,6 +496,7 @@ class TestErrorHandling:
 
             result = chunked.run()
 
+            assert offsets == [1000, 1000, 10000, 19000]
             assert any(duration > 12_000 for duration in CoverageRetryMockASR.run_durations)
             assert all(
                 duration <= 12_100

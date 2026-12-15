@@ -67,7 +67,7 @@ def _proposed_labels(asr_data: ASRData) -> list[str]:
     """Run legacy semantic stages as proposals without mutating production data."""
     from subforge.core.asr.speaker_diarization import smooth_speaker_assignments
 
-    original = [segment.speaker_id for segment in asr_data.segments]
+    original = [(s.speaker_id, [w.speaker_id for w in s.words]) for s in asr_data.segments]
     try:
         # The wider edge window is proposal-only. Every changed label still has
         # to pass the acoustic verifier below before it reaches production data.
@@ -78,8 +78,10 @@ def _proposed_labels(asr_data: ASRData) -> list[str]:
         )
         return [segment.speaker_id for segment in asr_data.segments]
     finally:
-        for segment, label in zip(asr_data.segments, original):
+        for segment, (label, word_labels) in zip(asr_data.segments, original):
             segment.speaker_id = label
+            for word, word_label in zip(segment.words, word_labels):
+                word.speaker_id = word_label
 
 
 def _changed_blocks(current: list[str], proposed: list[str]) -> list[tuple[int, int, str, str]]:
@@ -156,6 +158,57 @@ def _speaker_centroids(
     return centroids
 
 
+def _verify_recovered_block(block, read_audio, embeddings):
+    """Require both models to identify one voice across the recovered phrase."""
+    import numpy as np
+
+    start, end = block[0].start_time, block[-1].end_time
+    if not 650 <= end - start <= 4000:
+        return False
+
+    def identify(a, b, min_margin):
+        votes = []
+        samples = read_audio(a, b)
+        for embed, centers in embeddings:
+            vector = embed(samples)
+            scores = sorted(
+                (float(np.dot(vector, center)), label) for label, center in centers.items()
+            )
+            if len(scores) < 2 or not all(np.isfinite(score) for score, _ in scores):
+                return None
+            (runner_up, _), (score, label) = scores[-2:]
+            if score - runner_up < min_margin:
+                return None
+            votes.append(label)
+        return votes[0] if votes[0] == votes[1] else None
+
+    winner = identify(start, end, DEFAULT_SIMILARITY_MARGIN)
+    if winner is None or all(s.speaker_id == winner for s in block):
+        return False
+    # Confirm the part whose attribution would actually change. A clear voice
+    # later in the phrase cannot overrule someone else's earlier interjection.
+    for i, j, label in _runs(block):
+        if label == winner:
+            continue
+        a, b = block[i].start_time, block[j - 1].end_time
+        if b - a < 300:
+            return False
+        if (a, b) == (start, end):
+            inset = (end - start) // 4
+            if (
+                identify(start, end - inset, 0.03) != winner
+                or identify(start + inset, end, 0.03) != winner
+            ):
+                return False
+        else:
+            pad = min(180, max(0, (850 - (b - a)) // 2))
+            if identify(max(start, a - pad), min(end, b + pad), 0.03) != winner:
+                return False
+    for segment in block:
+        segment.set_speaker_id(winner)
+    return True
+
+
 def verify_speaker_assignment_proposals(
     asr_data: ASRData,
     *,
@@ -173,23 +226,31 @@ def verify_speaker_assignment_proposals(
     if len(segments) < 2:
         return SpeakerVerificationStats()
     current = [segment.speaker_id for segment in segments]
-    speaker_count = len({label for label in current if label})
+    speaker_ids = {label for label in current if label}
+    speaker_count = len(speaker_ids)
     if speaker_count < 2:
         return SpeakerVerificationStats()
 
     regions = tuple(overlap_regions)
     proposed = _proposed_labels(asr_data)
     blocks = _changed_blocks(current, proposed)
-    if not blocks:
+    recovered = []
+    if confirmation_embedding is not None:
+        for start_ms, end_ms in getattr(asr_data, "recovered_speech_ranges", ()):
+            block = [s for s in segments if start_ms <= s.start_time and s.end_time <= end_ms]
+            if len(block) >= 2 and block[0].start_time == start_ms and block[-1].end_time == end_ms:
+                recovered.append(block)
+    if not blocks and not recovered:
         return SpeakerVerificationStats()
 
-    centroids = _speaker_centroids(segments, read_audio, embedding, regions)
+    reference_exclusions = regions + tuple((b[0].start_time, b[-1].end_time) for b in recovered)
+    centroids = _speaker_centroids(segments, read_audio, embedding, reference_exclusions)
     confirmation_centroids = (
         _speaker_centroids(
             segments,
             read_audio,
             confirmation_embedding,
-            regions,
+            reference_exclusions,
             robust=True,
         )
         if confirmation_embedding is not None
@@ -199,65 +260,39 @@ def verify_speaker_assignment_proposals(
     skipped_overlap = 0
     skipped_reference = 0
     skipped_consensus = 0
-    for start, end, current_label, proposed_label in blocks:
+    for start, end, _current_label, proposed_label in blocks:
         start_ms = segments[start].start_time
         end_ms = segments[end - 1].end_time
         if _intersects(start_ms, end_ms, regions):
             skipped_overlap += 1
             continue
-        if not proposed_label or proposed_label not in centroids:
+        if (
+            proposed_label not in speaker_ids
+            or speaker_ids != centroids.keys()
+            or (confirmation_embedding is not None and speaker_ids != confirmation_centroids.keys())
+        ):
             skipped_reference += 1
             continue
         samples = read_audio(start_ms, end_ms)
-        vector = embedding(samples)
-        proposed_score = float(np.dot(vector, centroids[proposed_label]))
-        if current_label:
-            if current_label not in centroids:
-                skipped_reference += 1
-                continue
-            current_score = float(np.dot(vector, centroids[current_label]))
-        else:
-            alternative_scores = [
-                float(np.dot(vector, centroid))
-                for label, centroid in centroids.items()
-                if label != proposed_label
-            ]
-            if not alternative_scores:
-                skipped_reference += 1
-                continue
-            current_score = max(alternative_scores)
-        primary_delta = proposed_score - current_score
+
+        def lead_over_other_speakers(embed, centers):
+            vector = embed(samples)
+            scores = {label: float(np.dot(vector, center)) for label, center in centers.items()}
+            if not all(np.isfinite(score) for score in scores.values()):
+                return -np.inf
+            return scores[proposed_label] - max(v for k, v in scores.items() if k != proposed_label)
+
+        primary_delta = lead_over_other_speakers(embedding, centroids)
         if confirmation_embedding is None and primary_delta < similarity_margin:
             continue
         if confirmation_embedding is not None:
-            if proposed_label not in confirmation_centroids:
-                skipped_reference += 1
-                continue
-            confirmation_vector = confirmation_embedding(samples)
-            confirmation_proposed = float(
-                np.dot(confirmation_vector, confirmation_centroids[proposed_label])
+            confirmation_delta = lead_over_other_speakers(
+                confirmation_embedding, confirmation_centroids
             )
-            if current_label:
-                if current_label not in confirmation_centroids:
-                    skipped_reference += 1
-                    continue
-                confirmation_current = float(
-                    np.dot(confirmation_vector, confirmation_centroids[current_label])
-                )
-            else:
-                alternative_scores = [
-                    float(np.dot(confirmation_vector, centroid))
-                    for label, centroid in confirmation_centroids.items()
-                    if label != proposed_label
-                ]
-                if not alternative_scores:
-                    skipped_reference += 1
-                    continue
-                confirmation_current = max(alternative_scores)
-            confirmation_delta = confirmation_proposed - confirmation_current
-            standard_supported = (
-                primary_delta >= similarity_margin
-                and confirmation_delta >= confirmation_similarity_margin
+            standard_supported = primary_delta >= similarity_margin and confirmation_delta >= (
+                max(0.0, confirmation_similarity_margin)
+                if speaker_count > 2
+                else confirmation_similarity_margin
             )
             consensus_rescue = (
                 speaker_count == 2
@@ -268,11 +303,17 @@ def verify_speaker_assignment_proposals(
                 skipped_consensus += 1
                 continue
         for segment in segments[start:end]:
-            segment.speaker_id = proposed_label
+            segment.set_speaker_id(proposed_label)
         accepted += 1
 
+    if (
+        speaker_ids == centroids.keys() == confirmation_centroids.keys()
+        and confirmation_embedding is not None
+    ):
+        models = ((embedding, centroids), (confirmation_embedding, confirmation_centroids))
+        accepted += sum(_verify_recovered_block(block, read_audio, models) for block in recovered)
     return SpeakerVerificationStats(
-        proposals=len(blocks),
+        proposals=len(blocks) + len(recovered),
         accepted=accepted,
         skipped_overlap=skipped_overlap,
         skipped_reference=skipped_reference,
@@ -288,6 +329,8 @@ def verify_speakers_with_pipeline(
     device: str,
     model_dir: str | None = None,
     overlap_regions: Iterable[tuple[int, int]] = (),
+    dialogue_turns=None,
+    dialogue_stereo: tuple[str, dict] | None = None,
 ) -> SpeakerVerificationStats:
     """Run acoustic verification with an already acquired Community-1 pipeline."""
     import numpy as np
@@ -349,10 +392,24 @@ def verify_speakers_with_pipeline(
                     "WeSpeaker ECAPA-TDNN512-LM is not installed; using Community-1 verification only"
                 )
 
-        return verify_speaker_assignment_proposals(
+        regions = tuple(overlap_regions)
+        stats = verify_speaker_assignment_proposals(
             asr_data,
             read_audio=_read_audio,
             embedding=_embedding,
             confirmation_embedding=confirmation_embedding,
-            overlap_regions=overlap_regions,
+            overlap_regions=regions,
         )
+        if dialogue_turns is not None and confirmation_embedding is not None:
+            from .dialogue_review import review_dialogue
+
+            count = review_dialogue(
+                asr_data,
+                _read_audio,
+                (_embedding, confirmation_embedding),
+                regions,
+                dialogue_turns,
+                stereo=dialogue_stereo,
+            )
+            logger.info("Verified %d additional dialogue turns", count)
+        return stats

@@ -8,11 +8,18 @@ import logging
 import re
 import tempfile
 import uuid
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
 from .asr_data import ASRData, reasonable_word_duration_ms
-from .speech_gap_repair import corroborates, word_key
+from .laughter_review import (
+    laughter_boundary,
+    laughter_ranges,
+    same_gap_issue,
+    stretched_prefix_echoes,
+)
+from .speech_gap_repair import corroborates, subtract_non_speech_ranges, word_key
 
 logger = logging.getLogger(__name__)
 MAX_WINDOWS = 3
@@ -59,17 +66,40 @@ def _audit(data: ASRData, samples):
     )
     # Subtract confirmed non-speech from VAD evidence, not entire uncovered gaps:
     # another real omitted utterance in the same gap must still be detected.
-    for excluded in data.confirmed_non_speech_ranges:
-        lo, hi = round(excluded["start"] * 1000), round(excluded["end"] * 1000)
-        speech = [
-            piece
-            for a, b in speech
-            for piece in ((a, min(b, lo)), (max(a, hi), b))
-            if piece[1] > piece[0]
-        ]
+    speech = subtract_non_speech_ranges(speech, data.confirmed_non_speech_ranges)
     gaps = _critical_aligned_speech_gaps(
         {"segments": [{"words": words}]}, speech, len(samples) / 16000
     )
+    # Truncating the shadow word can leave a real interjection under its first
+    # syllable. Probe the full interval of a long, weakly aligned repeated word.
+    # An unscored copy of several words can mask a different voice just as
+    # a prolonged single word can. Keep this evidence until acoustic review.
+    repeated = [
+        (data.segments[i].start_time / 1000, data.segments[j - 1].end_time / 1000)
+        for i, j in stretched_prefix_echoes(data)
+    ]
+    for prev, seg in zip(data.segments, data.segments[1:]):
+        if (
+            seg.end_time - seg.start_time >= 2400
+            and 0 <= seg.start_time - prev.end_time <= 1500
+            and re.fullmatch(r"[a-z]+", token := seg.text.casefold().strip(".,!?"))
+            and prev.text.casefold().strip(".,!?") == token
+            and all(
+                len(s.words) == 1
+                and s.words[0].timing_source == "forced_alignment"
+                and s.words[0].alignment_score is not None
+                and s.words[0].alignment_score < 0.35
+                for s in (prev, seg)
+            )
+        ):
+            repeated.append((seg.start_time / 1000, seg.end_time / 1000))
+    if repeated:
+        voices = _detect_speech_in_mlx_gaps(samples, 16000, repeated, threshold=0.75)
+        voices = subtract_non_speech_ranges(voices, data.confirmed_non_speech_ranges)
+        for start, end in repeated:
+            voiced = sum(max(0, min(b / 1000, end) - max(a / 1000, start)) for a, b in voices)
+            if voiced >= 0.5 and not any(g.start < end and g.end > start for g in gaps):
+                gaps.append(_SpeechBackedGap(start, end, voiced, voiced / (end - start), True))
     # Candidate discovery is deliberately weaker than automatic replacement.
     # The old helper has a hidden 2.5-second floor and a 75% short-gap gate;
     # ordinary pauses within a missing sentence made both Vietnam examples pass.
@@ -247,6 +277,20 @@ def _proposal(original, decoded, start, end, allowed=None, *, tight=False):
     return lo, hi, replacement
 
 
+def _preserves_recurring_names(original, proposal):
+    # Re-decoding a noisy gap can turn a repeatedly named place into ordinary
+    # homophones, even in clear neighboring speech outside the gap.
+    names = Counter()
+    for prev, seg in zip(original.segments, original.segments[1:]):
+        token = seg.text.strip(".,!?;:\" ")
+        if re.fullmatch(r"[A-Z][a-z]{2,}", token) and not re.search(r"[.!?][\"']?$", prev.text):
+            names[token.casefold()] += 1
+    lo, hi, new = proposal
+    old_counts = Counter(word_key({"word": s.text}) for s in original.segments[lo:hi])
+    new_counts = Counter(word_key({"word": s.text}) for s in new)
+    return all(new_counts[k] >= old_counts[k] for k, count in names.items() if count >= 2)
+
+
 def _consensus_proposal(original, first, second, start, end):
     common = {i for i, _ in _matching_anchors(original, first)} & {
         i for i, _ in _matching_anchors(original, second)
@@ -260,6 +304,8 @@ def _consensus_proposal(original, first, second, start, end):
             proposal is not None
             and confirmed is not None
             and proposal[:2] == confirmed[:2]
+            and _preserves_recurring_names(original, proposal)
+            and _preserves_recurring_names(original, confirmed)
             and _corroborates_repair(
                 _words(ASRData(proposal[2])), _words(ASRData(confirmed[2]))
             )
@@ -275,7 +321,7 @@ def _decode(context, left, right, config, factory, callback):
         context.audio_segment()[left:right].export(str(path), format="wav").close()
         decoded = factory(str(path), config).run(callback=lambda _p, _m: _checkpoint(config))
     _checkpoint(config)
-    if decoded.coverage_issues or not decoded.is_word_timestamp():
+    if not decoded.is_word_timestamp():
         raise ValueError("Local recognition still needs review")
     decoded.clip_to_media_duration(right - left)
     # Audit after transformations: native overlong words cannot hide the hole.
@@ -287,6 +333,10 @@ def _decode(context, left, right, config, factory, callback):
         for word in seg.words:
             word.start_time += left
             word.end_time += left
+    decoded.coverage_issues = [
+        {**issue, "start": issue["start"] + left / 1000, "end": issue["end"] + left / 1000}
+        for issue in decoded.coverage_issues
+    ]
     return decoded
 
 
@@ -309,6 +359,140 @@ def _save_evidence(records):
     logger.info("Final speech coverage evidence: %s", path)
 
 
+def _apply_confirmed_laughter(data, gap, spans, samples):
+    candidate = copy.copy(data)
+    candidate.confirmed_non_speech_ranges = [*data.confirmed_non_speech_ranges, *spans]
+    remaining = _audit(candidate, samples)
+    if any(g.start < gap.end and g.end > gap.start for g in remaining):
+        return None
+    data.confirmed_non_speech_ranges = candidate.confirmed_non_speech_ranges
+    data.coverage_issues = [
+        issue
+        for issue in data.coverage_issues
+        if not (
+            same_gap_issue(issue, gap.start, gap.end)
+            and gap.start <= issue["start"] <= issue["end"] <= gap.end
+        )
+    ]
+    return remaining
+
+
+def _laughter_echo_replacement(original, prefix, width, start, stop, end, first, second):
+    # Both decodes must leave the disputed words' entire interval empty.
+    if any(d.coverage_issues for d in (first, second)) or any(
+        s.start_time < stop and s.end_time > start for d in (first, second) for s in d.segments
+    ):
+        return None
+    agreed = _consensus_proposal(original, first, second, start / 1000, end / 1000)
+    if agreed is None:
+        return None
+    (lo, hi, replacement), _ = agreed
+    if original.segments[lo] is not prefix or hi - lo < 2 * width:
+        return None
+    # Only the phantom prefix may disappear. The words after the laugh must
+    # survive verbatim, including digits and punctuation in model names.
+    restored_count = sum(s.end_time <= start for s in replacement)
+    retained = original.segments[lo + width : hi]
+    if not restored_count or [s.text.casefold() for s in replacement[restored_count:]] != [
+        s.text.casefold() for s in retained
+    ]:
+        return None
+    return hi - lo, replacement
+
+
+def _review_laughter_echoes(data, context, config, factory, callback, gaps):
+    """A forced-alignment echo can occupy laughter and hide a nearby omitted line."""
+    duration = len(context.samples()) // 16
+    for i, j in reversed(list(stretched_prefix_echoes(data))[:MAX_WINDOWS]):
+        _checkpoint(config)
+        start = data.segments[i].start_time
+        stop = data.segments[j - 1].end_time
+        end = data.segments[j].start_time
+        spans = laughter_ranges(context, start / 1000, end / 1000)
+        if not any(s["start"] * 1000 <= start + 250 and s["end"] * 1000 >= stop for s in spans):
+            continue
+        windows = [
+            (max(0, start - pad), min(duration, end + pad))
+            for pad in (CONTEXT_MS, CONTEXT_MS + 2000)
+        ]
+        if windows[0] == windows[1]:
+            continue
+        callback(95, "Checking a repeated phrase against original audio...")
+        try:
+            first, second = [_decode(context, a, b, config, factory, callback) for a, b in windows]
+            local = ASRData(
+                [
+                    s
+                    for s in data.segments
+                    if windows[0][0] <= s.start_time and s.end_time <= windows[0][1]
+                ],
+                granularity="word",
+            )
+            proposal = _laughter_echo_replacement(
+                local, data.segments[i], j - i, start, stop, end, first, second
+            )
+            if proposal is None:
+                continue
+            count, replacement = proposal
+            existing = data.confirmed_non_speech_ranges + data.excluded_speech_ranges
+            if any(
+                s.start_time < r["end"] * 1000 and s.end_time > r["start"] * 1000
+                for s in replacement
+                for r in [*spans, *existing]
+            ):
+                continue
+            candidate = copy.copy(data)
+            candidate.segments = [*data.segments[:i], *replacement, *data.segments[i + count :]]
+            candidate.confirmed_non_speech_ranges = [*data.confirmed_non_speech_ranges, *spans]
+            after = _audit(candidate, context.samples())
+            if any(
+                not any(g.start >= prev.start - 0.05 and g.end <= prev.end + 0.05 for prev in gaps)
+                for g in after
+            ):
+                continue
+            data.segments = candidate.segments
+            data.confirmed_non_speech_ranges = candidate.confirmed_non_speech_ranges
+            gaps = after
+        except Exception:
+            _checkpoint(config)
+            logger.warning("Could not verify suspected echo at %.3fs", start / 1000, exc_info=True)
+    return gaps
+
+
+def _recovery_context_bounds(data, gap):
+    """Use neighboring cue edges when the reported gap occupies an entire word."""
+    start, end = round(gap.start * 1000), round(gap.end * 1000)
+    if gap.is_internal:
+        # A fabricated phrase has no trustworthy internal boundaries. Give its
+        # surrounding context whole seconds of audio, independent of the
+        # aligner's arbitrary division between the repeated words.
+        for i, j in stretched_prefix_echoes(data):
+            if data.segments[i].start_time == start and data.segments[j - 1].end_time == end:
+                return start // 1000 * 1000, (end + 999) // 1000 * 1000
+        for i in range(1, len(data.segments) - 1):
+            word = data.segments[i]
+            if (word.start_time, word.end_time) == (start, end):
+                # The forced word is the suspect, so its own edges are unreliable.
+                # Bound the extra padding to avoid chasing long pauses.
+                left = data.segments[i - 1].end_time
+                right = data.segments[i + 1].start_time
+                return max(start - 2000, min(start, left)), min(end + 2000, max(end, right))
+    return start, end
+
+
+def _recovered_utterance(replacement, gap):
+    inside = [
+        s
+        for s in replacement
+        if s.start_time >= round(gap.start * 1000) and s.end_time <= round(gap.end * 1000)
+    ]
+    if not 2 <= len(inside) <= 16 or any(len(s.words) != 1 for s in inside):
+        return []
+    if any(b.start_time - a.end_time > 300 for a, b in zip(inside, inside[1:])):
+        return []
+    return inside
+
+
 def repair_final_coverage(data, audio_path, config, callback, factory, analysis_context=None):
     """Bounded local recovery, with unresolved regions propagated to existing UI."""
     if not data.is_word_timestamp():
@@ -324,6 +508,7 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
             context = AudioAnalysisContext(audio_path)
         samples = context.samples()
         gaps = _audit(data, samples)
+        gaps = _review_laughter_echoes(data, context, config, factory, callback, gaps)
     except Exception:
         _checkpoint(config)
         logger.warning("Final speech coverage audit unavailable", exc_info=True)
@@ -343,8 +528,9 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
         # Previous accepted repair may have covered more than one original gap.
         if not any(g.start < gap.end and g.end > gap.start for g in current):
             continue
-        left = max(0, round(gap.start * 1000) - CONTEXT_MS)
-        right = min(duration_ms, round(gap.end * 1000) + CONTEXT_MS)
+        context_start, context_end = _recovery_context_bounds(data, gap)
+        left = max(0, context_start - CONTEXT_MS)
+        right = min(duration_ms, context_end + CONTEXT_MS)
         confirm_left, confirm_right = max(0, left - 2000), min(duration_ms, right + 2000)
         if (confirm_left, confirm_right) == (left, right):
             # A whole-file window cannot be confirmed by decoding identical input.
@@ -374,18 +560,42 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
         try:
             first = _decode(context, left, right, config, factory, callback)
             record["decoded"] = _words(first)
+            second = None
+            boundary = (
+                laughter_boundary(original, first, gap.start, gap.end)
+                if gap.is_internal and 2 <= gap.end - gap.start < 6
+                else None
+            )
+            if boundary:
+                spans = laughter_ranges(context, gap.start, gap.end)
+                if spans:
+                    second = _decode(
+                        context, confirm_left, confirm_right, config, factory, callback
+                    )
+                    record["confirmation"] = _words(second)
+                    if laughter_boundary(original, second, gap.start, gap.end) == boundary:
+                        after = _apply_confirmed_laughter(data, gap, spans, samples)
+                        if after is not None:
+                            current = after
+                            record.update(status="confirmed_laughter", non_speech_ranges=spans)
+                            continue
+            if first.coverage_issues:
+                raise ValueError("Local recognition still needs review")
             proposal = _proposal(original, first, gap.start, gap.end)
             if proposal is None:
                 raise ValueError("No safe surrounding anchors")
-            second = _decode(context, confirm_left, confirm_right, config, factory, callback)
+            if second is None:
+                second = _decode(context, confirm_left, confirm_right, config, factory, callback)
+            if second.coverage_issues:
+                raise ValueError("Local recognition still needs review")
             record["confirmation"] = _words(second)
             agreed = _consensus_proposal(original, first, second, gap.start, gap.end)
             if agreed is None:
                 # A 22s clip read "80-ish thousand dollar" as "$80,000".
                 # One wider independent decode can corroborate either reading;
                 # never normalize away the approximation or a changed number.
-                retry_left = max(0, round(gap.start * 1000) - CONTEXT_MS - 4000)
-                retry_right = min(duration_ms, round(gap.end * 1000) + CONTEXT_MS + 4000)
+                retry_left = max(0, context_start - CONTEXT_MS - 4000)
+                retry_right = min(duration_ms, context_end + CONTEXT_MS + 4000)
                 retry_window = (retry_left, retry_right)
                 retry_cost = (retry_right - retry_left) / 1000
                 if (
@@ -394,6 +604,8 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
                 ):
                     decoded_seconds += retry_cost
                     third = _decode(context, retry_left, retry_right, config, factory, callback)
+                    if third.coverage_issues:
+                        raise ValueError("Local recognition still needs review")
                     record["retry_window"] = [retry_left / 1000, retry_right / 1000]
                     record["retry"] = _words(third)
                     agreed = _consensus_proposal(original, second, third, gap.start, gap.end)
@@ -411,6 +623,37 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
             ):
                 raise ValueError("Recovery conflicts with confirmed non-speech evidence")
             begin, finish = original.segments[lo].start_time, original.segments[hi].start_time
+            utterance = _recovered_utterance(replacement, gap)
+            timing_verified = False
+            if utterance and getattr(config, "speaker_diarization", "off") != "off":
+                try:
+                    verifier = factory(audio_path, config)
+                    first_word = replacement.index(utterance[0])
+                    last_word = first_word + len(utterance) - 1
+                    lower, upper = round(gap.start * 1000), round(gap.end * 1000)
+                    if first_word:
+                        lower = max(lower, replacement[first_word - 1].end_time)
+                    if last_word + 1 < len(replacement):
+                        upper = min(upper, replacement[last_word + 1].start_time)
+                    timing_verified = verifier.refine_recovered_word_times(
+                        utterance,
+                        samples,
+                        (lower, upper),
+                        lambda *_: _checkpoint(config),
+                    )
+                except Exception:
+                    _checkpoint(config)
+                    logger.warning("Could not refine recovered word times", exc_info=True)
+            if (
+                getattr(config, "speaker_diarization", "off") != "off"
+                and any(
+                    data.segments[i].start_time == round(gap.start * 1000)
+                    and data.segments[j - 1].end_time == round(gap.end * 1000)
+                    for i, j in stretched_prefix_echoes(data)
+                )
+                and not timing_verified
+            ):
+                raise ValueError("Unscored repeated phrase has no corroborated acoustic alignment")
             candidate = copy.deepcopy(data)
             candidate.segments = [
                 s for s in candidate.segments if not begin <= s.start_time < finish
@@ -418,7 +661,15 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
             candidate.segments.extend(copy.deepcopy(replacement))
             candidate.segments.sort(key=lambda s: s.start_time)
             after = _audit(candidate, samples)
-            if any(g.start < gap.end and g.end > gap.start for g in after):
+            residual = [g for g in after if g.start < gap.end and g.end > gap.start]
+            if residual and not (
+                timing_verified
+                and all(
+                    g.end * 1000 <= utterance[0].start_time
+                    or g.start * 1000 >= utterance[-1].end_time
+                    for g in residual
+                )
+            ):
                 raise ValueError("Recovered timeline still has missing speech")
             # Reject any newly introduced hole, including either splice edge.
             if any(
@@ -429,6 +680,10 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
             ):
                 raise ValueError("Recovery introduced a new speech gap")
             data.segments = candidate.segments
+            if utterance:
+                data.recovered_speech_ranges.append(
+                    (utterance[0].start_time, utterance[-1].end_time)
+                )
             current = after
             data.coverage_issues = [
                 i
@@ -436,7 +691,7 @@ def repair_final_coverage(data, audio_path, config, callback, factory, analysis_
                 if not (begin / 1000 <= i["start"] and i["end"] <= finish / 1000)
             ]
             record.update(
-                status="recovered",
+                status="partially_recovered" if residual else "recovered",
                 replacement=[begin / 1000, finish / 1000],
                 after=_words(ASRData(replacement)),
             )

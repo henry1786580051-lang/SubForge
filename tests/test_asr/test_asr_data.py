@@ -337,7 +337,7 @@ class TestSplitToWordsEdgeCases:
         asr_data.split_to_word_segments()
         texts = [seg.text for seg in asr_data.segments]
         assert "version" in texts
-        assert "3" in texts or "14" in texts  # 数字应被分开
+        assert "3.14" in texts
         assert "build" in texts
         assert "2024" in texts
 
@@ -1243,7 +1243,7 @@ class TestChineseTranslationPunctuationFinalization:
         asr_data.replace_chinese_translation_punctuation()
 
         assert asr_data.segments[0].text == "Hello, world."
-        assert asr_data.segments[0].translated_text == "你好 世界 这是测试 完成"
+        assert asr_data.segments[0].translated_text == "你好  世界  这是测试  完成"
         assert asr_data.segments[1].text == "中文原文，保留。"
         assert asr_data.segments[1].translated_text == "English, translation."
 
@@ -1267,7 +1267,7 @@ class TestChineseTranslationPunctuationFinalization:
 
         asr_data.replace_chinese_translation_punctuation()
 
-        assert asr_data.segments[0].translated_text == "REM睡眠 很常见 版本3.5见himss.com"
+        assert asr_data.segments[0].translated_text == "REM睡眠  很常见  版本3.5见himss.com"
         assert asr_data.segments[1].translated_text == "《Nightmare Obscura》"
 
     def test_round_trip_latin_only_translated_title(self):
@@ -1278,21 +1278,30 @@ class TestChineseTranslationPunctuationFinalization:
         assert parsed.segments[0].text == "Nightmare Obscura."
         assert parsed.segments[0].translated_text == "《Nightmare Obscura》"
 
-    def test_removes_only_trailing_enumeration_comma(self):
-        asr_data = ASRData(
-            [
-                ASRDataSeg(
-                    "A, B, and C.",
-                    0,
-                    1000,
-                    translated_text="甲、乙、丙、",
-                )
-            ]
-        )
+    @pytest.mark.parametrize("mark", list("，。！？、：；…—,.!?:;") + ["……", "——", "？！", "， 。  "])
+    def test_pause_inside_line_and_no_space_at_end(self, mark):
+        from subforge.core.utils.subtitle_text import finalize_chinese_translation_punctuation as clean
 
-        asr_data.replace_chinese_translation_punctuation()
+        assert clean(f"你好{mark}世界{mark}") == "你好  世界"
+        assert clean(f"你好  {mark}\t　世界{mark}  \r\n下一句{mark}") == "你好  世界\r\n下一句"
 
-        assert asr_data.segments[0].translated_text == "甲、乙、丙"
+    @pytest.mark.parametrize(("text", "expected"), [
+        ("真的吗？当然！来试试吧。", "真的吗  当然  来试试吧"),
+        ("他说：“走吧！”然后就走了。", "他说  “走吧”  然后就走了"),
+        ("《街拍》：“准备好了吗？”", "《街拍》  “准备好了吗”"),
+        ("光圈 f/2.8，X-T6、X100VI，16:9 或 3：2。", "光圈 f/2.8  X-T6  X100VI  16:9 或 3：2"),
+        ("油耗 24.3 mpg；1,250 转，折扣 20%！", "油耗 24.3 mpg  1,250 转  折扣 20%"),
+        ("时间 09:30，焦段 24～70 mm。", "时间 09:30  焦段 24～70 mm"),
+        ("网址：https://a.cn/c?x=1&y=2。", "网址  https://a.cn/c?x=1&y=2"),
+        ("中文，结束。\nHello, world!", "中文  结束\nHello, world!"),
+        ("现有  两个空格", "现有  两个空格"),
+        ("♪ ♪", "♪ ♪"),
+    ])
+    def test_formatting_preserves_meaningful_symbols_and_line_breaks(self, text, expected):
+        from subforge.core.utils.subtitle_text import finalize_chinese_translation_punctuation as clean
+
+        assert clean(text) == expected
+        assert clean(clean(text)) == expected
 
     def test_finalization_is_idempotent(self):
         asr_data = ASRData(
@@ -1310,7 +1319,7 @@ class TestChineseTranslationPunctuationFinalization:
         finalized = asr_data.segments[0].translated_text
         asr_data.replace_chinese_translation_punctuation()
 
-        assert finalized == "版本3.5 详见himss.com"
+        assert finalized == "版本3.5  详见himss.com"
         assert asr_data.segments[0].translated_text == finalized
 
 
@@ -1810,6 +1819,17 @@ class TestConservativeTimingRepair:
         assert data.segments[2].start_time == 2_170
         assert data.segments[3].end_time == 3_030
 
+    def test_vad_padding_never_extends_words_beyond_known_media_end(self):
+        data = ASRData([
+            ASRDataSeg("silicon", 33_540, 33_940, timestamp_granularity="word"),
+            ASRDataSeg("carbide.", 33_940, 34_710, timestamp_granularity="word"),
+        ])
+        data.clip_to_media_duration(35_000)
+        data.refine_word_edges_with_speech_segments([(33_540, 35_000)])
+        last = data.segments[-1]
+        assert last.end_time == last.words[-1].end_time == 35_000
+        assert last.start_time == 33_940
+
     def test_high_confidence_pass_repairs_large_utterance_tail_error(self):
         data = ASRData(
             [
@@ -2051,3 +2071,71 @@ class TestConservativeTimingRepair:
         data.extend_sentence_tails_conservatively([(900, 2_120)])
 
         assert data.segments[0].end_time == 2_150
+
+
+def test_resplit_reuses_word_evidence_cue_by_cue_after_srt_reload(tmp_path):
+    words = [
+        ASRWord("Fuji", 110, 209, "A", 0.96, 0.91, "forced_alignment", "en"),
+        ASRWord("X-T5.", 461, 730, "A", 0.94, 0.89, "forced_alignment", "en"),
+    ]
+    data = ASRData([
+        ASRDataSeg("Fuji X-T5.", 100, 800, words=words, speaker_id="A",
+                   timestamp_granularity="sentence"),
+        ASRDataSeg("GR-FOUR: 24.3 mpg.", 820, 1999),
+    ])
+    path = tmp_path / "reopen.srt"
+    data.save(str(path), speaker_style="none")
+    restored = ASRData.from_subtitle_file(str(path)).split_to_word_segments()
+    atoms = [s.words[0] for s in restored.segments]
+    assert atoms[:2] == words
+    assert restored.timing_source == "mixed"
+    assert [w.text for w in atoms[2:]] == ["GR-FOUR:", "24.3", "mpg."]
+    assert all(w.timing_source == "estimated" for w in atoms[2:])
+    assert (atoms[2].start_time, atoms[-1].end_time) == (820, 1999)
+    path.write_text(path.read_text(encoding="utf-8-sig").replace("X-T5", "X-T6"))
+    edited = ASRData.from_subtitle_file(str(path)).split_to_word_segments()
+    assert edited.timing_source == "estimated"
+    assert edited.segments[1].text == "X-T6."
+
+
+@pytest.mark.parametrize("source,second_start,expected", [
+    ("GR-FOUR on.", 330, "native"),
+    ("gr-four ON!", 330, "native"),
+    ("GR4 on.", 330, "estimated"),
+    ("GR-FOUR on.", 149, "estimated"),
+])
+def test_reuse_requires_lexical_alignment_and_ordered_word_times(source, second_start, expected):
+    words = [ASRWord("GR-FOUR", 10, 150, timing_source="native"),
+             ASRWord("on.", second_start, 530, timing_source="native")]
+    data = ASRData([ASRDataSeg(source, 0, 600, words=words)], granularity="sentence")
+    result = data.split_to_word_segments()
+    assert [s.text for s in result] == source.split()
+    assert all(s.timing_source == expected for s in result)
+    if expected == "native":
+        assert [(s.start_time, s.end_time) for s in result] == [(10, 150), (330, 530)]
+
+
+def test_reopen_old_single_word_export_restores_verified_speaker(tmp_path, monkeypatch):
+    from subforge.core.asr.asr_data import ASRWord
+    from subforge.core.utils import cache
+
+    contents = {}
+    monkeypatch.setattr(cache, "get_subtitle_language_cache", lambda: type("MemoryCache", (), {
+        "set": lambda self, key, value, **kwargs: contents.update({key: value}),
+        "get": lambda self, key, **kwargs: contents.get(key),
+    })())
+    cue = ASRDataSeg("nice", 100, 240, speaker_id="Speaker 2",
+                     words=[ASRWord("nice", 100, 240, speaker_id="Speaker 1")])
+    path = tmp_path / "old.srt"
+    ASRData([cue]).save(str(path))
+    reopened = ASRData.from_subtitle_file(str(path)).split_to_word_segments().segments[0]
+    assert reopened.speaker_id == reopened.words[0].speaker_id == "Speaker 2"
+    assert (reopened.start_time, reopened.end_time) == (100, 240)
+
+
+def test_srt_navigation_announcement_is_not_a_human_speaker(tmp_path):
+    data = ASRData([ASRDataSeg("Turn right.", 1000, 1800, speaker_id="Navigation")])
+    path = tmp_path / "navigation.srt"
+    data.save(str(path))
+    saved = ASRData.from_subtitle_file(str(path)).segments[0]
+    assert (saved.speaker_id, saved.text) == ("Navigation", "Turn right.")

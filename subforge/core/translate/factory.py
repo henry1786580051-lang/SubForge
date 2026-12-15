@@ -6,6 +6,7 @@ from subforge.core.translate.base import BaseTranslator
 from subforge.core.translate.bing_translator import BingTranslator
 from subforge.core.translate.context import TranslationContext
 from subforge.core.translate.deeplx_translator import DeepLXTranslator
+from subforge.core.translate.glossaries import GlossaryDomain
 from subforge.core.translate.google_translator import GoogleTranslator
 from subforge.core.translate.llm_translator import LLMTranslator
 from subforge.core.translate.quality.pipeline_identity import (
@@ -40,6 +41,7 @@ class TranslatorFactory:
         cache_namespace: str = "",
         pipeline_identity: TranslationPipelineIdentity = LEGACY_TRANSLATION_PIPELINE,
         max_word_count_cjk: int | None = None,
+        glossary_domain: GlossaryDomain = "auto",
     ) -> BaseTranslator:
         """创建翻译器实例"""
         try:
@@ -62,6 +64,7 @@ class TranslatorFactory:
                     llm_client=llm_client,
                     collect_canonical_evidence_telemetry=pipeline_identity.is_candidate,
                     max_word_count_cjk=max_word_count_cjk,
+                    glossary_domain=glossary_domain,
                 )
             elif translator_type == TranslatorType.GOOGLE:
                 batch_num = 5

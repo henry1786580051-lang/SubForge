@@ -1,11 +1,13 @@
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query, UploadFile
+from fastapi import APIRouter, HTTPException, Query, Response, UploadFile
+from pydantic import BaseModel, Field
 
 from app.security import validate_path
 
@@ -77,11 +79,58 @@ async def upload_file(file: UploadFile):
     return {"file_path": str(dest), "filename": safe_name}
 
 
+class PreviewRequest(BaseModel):
+    file_path: str = Field(min_length=1, max_length=4096)
+    start_ms: int = Field(ge=0, le=359999999)
+    duration_ms: int = Field(ge=1, le=30000)
+
+
+@router.post("/preview")
+def preview_audio(req: PreviewRequest):
+    """Return one bounded excerpt from the same original track used for ASR."""
+    try:
+        media = validate_path(req.file_path)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Access denied") from None
+    if not media.is_file():
+        raise HTTPException(status_code=404, detail="找不到原声文件，请重新关联素材。")
+    if media.suffix.lower() not in {
+        ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts",
+        ".mp3", ".m4a", ".wav", ".flac", ".aac", ".aiff", ".opus", ".ogg", ".wma",
+    }:
+        raise HTTPException(status_code=415, detail="此文件格式不支持原声回听。")
+    try:
+        pcm = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts,"
+                "mp3,wav,flac,aac,aiff,ogg",
+                "-ss", f"{req.start_ms / 1000:.3f}", "-i", str(media),
+                "-map", "0:a:0", "-t", f"{req.duration_ms / 1000:.3f}",
+                "-vn", "-ar", "24000", "-ac", "1", "-f", "s16le", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=12,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise HTTPException(status_code=503, detail="无法读取音轨，请检查 FFmpeg 后重试。") from None
+    if pcm.returncode or not pcm.stdout:
+        raise HTTPException(status_code=422, detail="此时间段没有可播放的音频，请核对关联素材。")
+    import io
+    import wave
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as track:
+        track.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        track.writeframes(pcm.stdout)
+    return Response(buffer.getvalue(), media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
 @router.get("/info")
 def get_file_info(path: str = Query(..., description="File path")):
     """Get media file information using ffprobe."""
     import json
-    import subprocess
 
     try:
         file_path = validate_path(path)

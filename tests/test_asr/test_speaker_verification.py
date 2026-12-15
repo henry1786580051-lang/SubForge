@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import subforge.core.asr.speaker_verification as verification
-from subforge.core.asr.asr_data import ASRData, ASRDataSeg
+from subforge.core.asr.asr_data import ASRData, ASRDataSeg, ASRWord
 
 
 def _speaker_data() -> ASRData:
@@ -30,6 +30,7 @@ def _identity_embedding(samples: np.ndarray) -> np.ndarray:
 
 def test_acoustic_verifier_accepts_only_supported_label_proposal(monkeypatch):
     data = _speaker_data()
+    data.segments[-1].words = [ASRWord("uncertain", 6000, 6500, speaker_id="Speaker 1")]
     monkeypatch.setattr(
         verification,
         "_proposed_labels",
@@ -48,6 +49,7 @@ def test_acoustic_verifier_accepts_only_supported_label_proposal(monkeypatch):
         "Speaker 2",
     ]
     assert stats.proposals == 1
+    assert data.segments[-1].words[0].speaker_id == "Speaker 2"
     assert stats.accepted == 1
 
 
@@ -248,9 +250,10 @@ def test_acoustic_verifier_never_changes_overlap_region(monkeypatch):
 
 def test_proposal_generation_restores_labels_when_smoothing_fails(monkeypatch):
     data = _speaker_data()
+    data.segments[0].words = [ASRWord("host", 0, 500, speaker_id="Speaker 1")]
 
     def fail_after_mutation(asr_data, **_kwargs):
-        asr_data.segments[0].speaker_id = "wrong"
+        asr_data.segments[0].set_speaker_id("wrong")
         raise RuntimeError("failed")
 
     import subforge.core.asr.speaker_diarization as diarization
@@ -260,6 +263,7 @@ def test_proposal_generation_restores_labels_when_smoothing_fails(monkeypatch):
     with pytest.raises(RuntimeError, match="failed"):
         verification._proposed_labels(data)
 
+    assert data.segments[0].words[0].speaker_id == "Speaker 1"
     assert [segment.speaker_id for segment in data.segments] == [
         "Speaker 1",
         "Speaker 2",
@@ -308,3 +312,79 @@ def test_pipeline_verifier_reads_only_needed_audio_and_applies_gate(tmp_path, mo
 
     assert data.segments[-1].speaker_id == "Speaker 2"
     assert stats.accepted == 1
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "rival_vote", "voice_change", "no_second_model", "not_recovered"]
+)
+def test_recovered_words_require_consistent_independent_voice_evidence(monkeypatch, fault):
+    data = _speaker_data()
+    data.segments[-1:] = [
+        ASRDataSeg(text, start, end, speaker_id="Speaker 1", timestamp_granularity="word")
+        for text, start, end in [("let", 6000, 6250), ("me", 6280, 6510), ("see", 6550, 6960)]
+    ]
+    if fault != "not_recovered":
+        data.recovered_speech_ranges = [(6000, 6960)]
+    monkeypatch.setattr(verification, "_proposed_labels", lambda d: [s.speaker_id for s in d])
+
+    def read(a, b):
+        if fault == "voice_change" and a > 6000:
+            return np.array([1.0, 0.0, 1.0])
+        return np.array([float(a < 3000), float(a >= 3000), float(a >= 6000)])
+
+    def confirm(v):
+        if fault == "rival_vote" and v[2]:
+            return np.array([1.0, 0.0])
+        return v[:2]
+
+    verification.verify_speaker_assignment_proposals(
+        data,
+        read_audio=read,
+        embedding=lambda v: v[:2],
+        confirmation_embedding=None if fault == "no_second_model" else confirm,
+        overlap_regions=[(6200, 6500)],
+    )
+    wanted = "Speaker 1" if fault else "Speaker 2"
+    assert [(s.speaker_id, s.words[0].speaker_id) for s in data.segments[-3:]] == [
+        (wanted, wanted)
+    ] * 3
+
+
+@pytest.mark.parametrize(
+    ("sample", "recovered", "expected"),
+    [
+        ([0.0, 0.6, 0.8], False, "Speaker 1"),
+        ([0.0, 0.9, 0.2], False, "Speaker 2"),
+        ([0.0, 0.2, 0.9], True, "Speaker 3"),
+        ([0.0, 0.72, 0.71], True, "Speaker 1"),
+    ],
+)
+def test_three_voice_proposals_compete_with_every_enrolled_voice(
+    monkeypatch, sample, recovered, expected
+):
+    labels = ["Speaker 1", "Speaker 2", "Speaker 3"]
+    refs = [
+        ASRDataSeg("reference", i * 3000, i * 3000 + 2400, speaker_id=label)
+        for i, label in enumerate(labels)
+    ]
+    tail = [
+        ASRDataSeg(text, a, b, speaker_id=labels[0], timestamp_granularity="word")
+        for text, a, b in [("I", 9000, 9350), ("agree", 9350, 9900)]
+    ]
+    data = ASRData(refs + tail)
+    if recovered:
+        data.recovered_speech_ranges = [(9000, 9900)]
+    monkeypatch.setattr(
+        verification, "_proposed_labels", lambda _: labels + [labels[0 if recovered else 1]] * 2
+    )
+
+    def read(a, b):
+        return np.array(sample) if a >= 9000 else np.eye(3)[a // 3000]
+
+    verification.verify_speaker_assignment_proposals(
+        data,
+        read_audio=read,
+        embedding=_identity_embedding,
+        confirmation_embedding=_identity_embedding,
+    )
+    assert [(s.speaker_id, s.words[0].speaker_id) for s in tail] == [(expected, expected)] * 2

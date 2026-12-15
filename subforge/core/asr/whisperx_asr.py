@@ -15,15 +15,19 @@ from typing import Any, Callable, List, Optional, Union, cast
 from ...config import MODEL_PATH
 from ..utils.logger import setup_logger
 from .alignment_models import (
-    ALIGNMENT_MODELS,
+    ALIGNMENT_MODEL_BY_NAME,
+    DEFAULT_EN_ALIGNMENT,
     alignment_model_for_language,
     is_alignment_model_ready,
+    normalize_alignment_model,
+    resolve_alignment_model,
 )
 from .asr_data import ASRData, ASRDataSeg, ASRWord, TimestampSource
 from .base import BaseASR
-from .compound_numbers import parse_tire_size
+from .compound_numbers import integer_to_english, number_to_english, parse_tire_size
 from .faster_whisper import find_faster_whisper_model_dir, resolve_faster_whisper_runtime
 from .model_cache import SingleEntryModelCache
+from .quantity_review import read_source_window, review_long_amounts, review_quantities
 from .status import ASRStatus
 from .worker_runtime import atomic_json_write as _atomic_json_write
 from .worker_runtime import log_tail as _worker_log_tail
@@ -86,8 +90,8 @@ MLX_FINAL_AUDIT_MIN_SPEECH_RATIO = 0.70
 MLX_AUDIO_SAMPLE_RATE = 16_000
 
 
-DEFAULT_EN_ALIGN_MODEL = "WAV2VEC2_ASR_LARGE_LV60K_960H"
-DEFAULT_EN_ALIGN_FILENAME = "wav2vec2_fairseq_large_lv60k_asr_ls960.pth"
+DEFAULT_EN_ALIGN_MODEL = DEFAULT_EN_ALIGNMENT.model_name
+DEFAULT_EN_ALIGN_FILENAME = DEFAULT_EN_ALIGNMENT.filename
 LOCAL_MLX_MODEL_NAMES = (
     "whisper-large-v3-fp16",
     "mlx-whisper-large-v3-fp16",
@@ -145,10 +149,8 @@ def _is_valid_mlx_model_dir(path: Path) -> bool:
 
 
 def _find_local_mlx_model() -> Path | None:
-    for candidate in _candidate_local_model_dirs():
-        if _is_valid_mlx_model_dir(candidate):
-            return candidate
-    return None
+    resolved = resolve_mlx_model("large-v3")
+    return Path(resolved) if is_valid_mlx_model_dir(resolved) else None
 
 
 def default_mlx_model() -> str:
@@ -158,14 +160,118 @@ def default_mlx_model() -> str:
     return "large-v3"
 
 
-def resolve_mlx_model(model: str = "") -> str:
-    """Resolve a configured MLX model name to its local path or HF repo."""
-    return _mlx_model_repo(model)
+def mlx_model_key(model: str) -> str:
+    """Map a UI key, local folder or managed snapshot to its catalog id."""
+    value = model.strip()
+    if value in {"", "auto", "default"}:
+        return "large-v3"
+    path = Path(value)
+    if path.name in LOCAL_MLX_MODEL_NAMES:
+        return "large-v3"
+    for key, repo in MLX_WHISPER_MODELS.items():
+        if path.name in {key, f"mlx-{key}", repo.split("/")[-1]}:
+            return key
+        if f"models--{repo.replace('/', '--')}" in path.parts:
+            return key
+    return value
 
 
 def is_valid_mlx_model_dir(path: str | Path) -> bool:
-    """Return whether a directory contains a usable MLX Whisper model."""
-    return _is_valid_mlx_model_dir(Path(path).expanduser())
+    """Reject empty, partially materialized and non-Whisper model directories."""
+    folder = Path(path).expanduser()
+    if not _is_valid_mlx_model_dir(folder):
+        return False
+    try:
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        if (
+            not isinstance(config, dict)
+            or not config.get("n_mels")
+            or not config.get("n_text_layer")
+        ):
+            return False
+        for filename in ("weights.safetensors", "weights.npz", "model.safetensors"):
+            weight = folder / filename
+            if not weight.is_file():
+                continue
+            if filename.endswith(".npz"):
+                import zipfile
+
+                # Inspect only the directory, never decompress model tensors here.
+                try:
+                    with zipfile.ZipFile(weight) as archive:
+                        groups = {
+                            item.filename.partition(".")[0]
+                            for item in archive.infolist()
+                            if item.filename.endswith(".npy") and item.file_size > 0
+                        }
+                    return {"encoder", "decoder"} <= groups
+                except zipfile.BadZipFile:
+                    return False
+            # A completed .safetensors file contains all declared tensor ranges.
+            with weight.open("rb") as stream:
+                size = int.from_bytes(stream.read(8), "little")
+                if not 0 < size <= 16 * 1024 * 1024:
+                    return False
+                metadata = json.loads(stream.read(size))
+            ends = [v["data_offsets"][1] for k, v in metadata.items() if k != "__metadata__"]
+            return bool(ends) and max(ends) > 0 and 8 + size + max(ends) == weight.stat().st_size
+    except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError):
+        return False
+    return False
+
+
+def _cached_mlx_paths(repo: str, root: Path):
+    """Inspect Hub cache refs locally, including snapshots copied without a ref."""
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    for base in dict.fromkeys([root, root / "hub", Path(HF_HUB_CACHE).expanduser()]):
+        cache = base / ("models--" + repo.replace("/", "--"))
+        snapshots = cache / "snapshots"
+        if not snapshots.is_dir():
+            continue
+        try:
+            revision = (cache / "refs" / "main").read_text(encoding="utf-8").strip()
+            if re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+                yield snapshots / revision
+        except (OSError, UnicodeError):
+            pass
+        try:
+            yield from sorted(
+                (p for p in snapshots.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                key=lambda p: p.stat().st_mtime_ns,
+                reverse=True,
+            )
+        except OSError:
+            continue
+
+
+def resolve_mlx_model(model: str = "", model_dir: str | Path | None = None) -> str:
+    """Resolve a local MLX model consistently for selection, inference and review.
+
+    An unresolved repo is a download identifier, never an inference request.
+    """
+    value = model.strip()
+    root = Path(model_dir or MODEL_PATH).expanduser()
+    key = mlx_model_key(value)
+    repo = MLX_WHISPER_MODELS.get(key)
+    if value and ("/" in value or Path(value).is_dir()):
+        explicit = Path(value).expanduser()
+        if is_valid_mlx_model_dir(explicit):
+            return str(explicit.absolute())
+    if not repo:
+        return value
+    paths = [root / repo.split("/")[-1], root / key, root / f"mlx-{key}"]
+    if key == "large-v3":
+        paths = (
+            [root / name for name in LOCAL_MLX_MODEL_NAMES] + paths + _candidate_local_model_dirs()
+        )
+    for path in dict.fromkeys(paths):
+        if is_valid_mlx_model_dir(path):
+            return str(path.absolute())
+    for path in _cached_mlx_paths(repo, root):
+        if is_valid_mlx_model_dir(path):
+            return str(path.absolute())
+    return repo
 
 
 def _normalize_language(language: str | None) -> str | None:
@@ -195,14 +301,6 @@ def _normalize_align_device(device: str | None) -> str:
     return "cpu"
 
 
-def _normalize_align_model(model: str | None) -> str:
-    """Map the downloaded torchaudio weight file to its pipeline identifier."""
-    value = (model or "").strip()
-    if value and Path(value).name.lower() == DEFAULT_EN_ALIGN_FILENAME:
-        return DEFAULT_EN_ALIGN_MODEL
-    return value
-
-
 def _normalize_compute_type(device: str, compute_type: str | None) -> str:
     value = (compute_type or "default").strip().lower()
     if value and value != "default":
@@ -211,19 +309,11 @@ def _normalize_compute_type(device: str, compute_type: str | None) -> str:
 
 
 def _mlx_model_repo(model: str) -> str:
-    value = (model or default_mlx_model()).strip()
-    if value in {"", "auto", "default"}:
-        return default_mlx_model()
-    if "/" in value or Path(value).exists():
-        return value
-    # Prefer a local MLX Large V3 FP16 directory for common short aliases. This
-    # keeps the packaged app from unexpectedly falling back to an online
-    # HuggingFace repo when the user has already downloaded the local model.
-    if value in {"large-v3", "large-v3-fp16", "whisper-large-v3-fp16"}:
-        local = _find_local_mlx_model()
-        if local:
-            return str(local)
-    return MLX_WHISPER_MODELS.get(value, value)
+    """Compatibility helper for callers using an implicit default model."""
+    if model.strip() in {"", "auto", "default"}:
+        default = default_mlx_model()
+        return MLX_WHISPER_MODELS.get(default, default)
+    return resolve_mlx_model(model)
 
 
 def _prepare_mlx_model_path(model: str, tmp_dir: Path) -> str:
@@ -471,6 +561,7 @@ def _detect_speech_in_mlx_gaps(
     threshold: float = 0.5,
     min_speech_ms: int = 160,
     min_silence_ms: int = 180,
+    detector: dict[str, str] | None = None,
 ) -> list[tuple[int, int]]:
     """Run VAD only inside long ASR holes instead of rescanning the full recording."""
     if not uncovered_gaps:
@@ -501,10 +592,16 @@ def _detect_speech_in_mlx_gaps(
 
     if ten_vad.is_available():
         try:
-            return _run(ten_vad)
+            result = _run(ten_vad)
+            if detector is not None:
+                detector["backend"] = "ten-vad"
+            return result
         except Exception as exc:
             logger.warning("TEN-VAD gap audit failed; using Silero VAD: %s", exc)
-    return _run(silero_vad)
+    result = _run(silero_vad)
+    if detector is not None:
+        detector["backend"] = "silero-vad"
+    return result
 
 
 def _usable_mlx_recovery_segment(
@@ -806,6 +903,8 @@ def _recover_mlx_speech_gaps(
     sample_rate: int,
     speech_segments_ms: list[tuple[int, int]],
     transcribe_clip: Callable[[Any], dict[str, Any]],
+    *,
+    speech_detector: str = "",
 ) -> dict[str, Any]:
     """Decode only VAD-confirmed holes while preserving every original segment."""
     original_segments = [
@@ -823,6 +922,20 @@ def _recover_mlx_speech_gaps(
     recovered: list[dict[str, Any]] = []
     recovered_gaps: list[dict[str, Any]] = []
     unresolved_gaps: list[dict[str, Any]] = []
+    non_speech_ranges = list(result.get("confirmed_non_speech_ranges") or [])
+    context_decodes: list[tuple[float, float, dict[str, Any]]] = []
+
+    def independent_vad(start: float, end: float) -> list[tuple[int, int]]:
+        from .silero_vad import run_vad_inference
+
+        return run_vad_inference(
+            audio[round(start * sample_rate) : round(end * sample_rate)],
+            sample_rate=sample_rate,
+            threshold=0.5,
+            min_speech_ms=160,
+            min_silence_ms=180,
+            speech_pad_ms=0,
+        )
 
     def decode_gap(
         gap: _SpeechBackedGap,
@@ -838,6 +951,7 @@ def _recover_mlx_speech_gaps(
         if end_sample <= start_sample:
             return []
         local_result = transcribe_clip(audio[start_sample:end_sample])
+        context_decodes.append((decode_start, decode_end, local_result))
         accepted: list[dict[str, Any]] = []
         for segment in local_result.get("segments") or []:
             if not isinstance(segment, dict) or not _usable_mlx_recovery_segment(
@@ -897,6 +1011,7 @@ def _recover_mlx_speech_gaps(
         return accepted
 
     for gap in gaps:
+        context_decodes.clear()
         accepted = decode_gap(gap, MLX_GAP_RECOVERY_CONTEXT_SECONDS)
         if not accepted:
             accepted = decode_gap(
@@ -905,6 +1020,30 @@ def _recover_mlx_speech_gaps(
             )
         accepted = _stitch_mlx_recovery_boundary(accepted, original_segments, gap)
         if not accepted:
+            from .gap_evidence import confirm_non_speech_gap
+
+            # TEN-VAD may mistake periodic vehicle chimes for dense speech.
+            # A failed decode cannot clear it on its own: require both existing
+            # context decodes to retain the surrounding words and a second VAD
+            # to find no utterance in the interior. Otherwise retain the gate.
+            try:
+                quiet = confirm_non_speech_gap(
+                    gap.start, gap.end, original_segments, context_decodes,
+                    lambda segment: _usable_mlx_recovery_segment(
+                        segment, speech_ratio=gap.speech_ratio,
+                    ),
+                    independent_vad,
+                ) if speech_detector == "ten-vad" else None
+            except Exception as exc:
+                logger.warning("Independent MLX non-speech check unavailable: %s", exc)
+                quiet = None
+            if quiet is not None:
+                non_speech_ranges.append(quiet)
+                logger.info(
+                    "Confirmed non-speech inside MLX gap %.3f-%.3fs with two context decodes and Silero",
+                    quiet["start"], quiet["end"],
+                )
+                continue
             unresolved_gaps.append(
                 {
                     "start": gap.start,
@@ -938,6 +1077,8 @@ def _recover_mlx_speech_gaps(
         merged["speech_gap_recovery"] = recovered_gaps
     if unresolved_gaps:
         merged["unresolved_speech_gaps"] = unresolved_gaps
+    if non_speech_ranges:
+        merged["confirmed_non_speech_ranges"] = non_speech_ranges
     return merged
 
 
@@ -1314,6 +1455,9 @@ def _audit_aligned_speech_coverage(
     short_ranges = [(a, b) for a, b in uncovered if b - a < MLX_GAP_RECOVERY_MIN_GAP_SECONDS]
     speech = _detect_speech_in_mlx_gaps(audio, sample_rate, long_ranges)
     speech.extend(_detect_speech_in_mlx_gaps(audio, sample_rate, short_ranges, threshold=0.75))
+    from .speech_gap_repair import subtract_non_speech_ranges
+
+    speech = subtract_non_speech_ranges(speech, aligned.get("confirmed_non_speech_ranges") or [])
     return _critical_aligned_speech_gaps(aligned, speech, duration)
 
 
@@ -1494,14 +1638,21 @@ def run_packaged_mlx_whisper_worker() -> None:
     request_path = Path(os.environ[_MLX_WORKER_REQUEST])
     output_path = Path(os.environ[_MLX_WORKER_OUTPUT])
     try:
-        import mlx_whisper
-
         for stream in (sys.stdout, sys.stderr):
             reconfigure = getattr(stream, "reconfigure", None)
             if callable(reconfigure):
                 reconfigure(line_buffering=True, write_through=True)
 
         request = json.loads(request_path.read_text(encoding="utf-8"))
+        if request.get("operation") == "transcribe2":
+            from .transcribe2 import decode_worker
+
+            result = decode_worker(request)
+            _atomic_json_write(output_path, {"ok": True, "data": result})
+            _exit_mlx_worker(0)
+            return
+        import mlx_whisper
+
         if request.get("operation") == "classify_ranges":
             from mlx_whisper.audio import SAMPLE_RATE
             from mlx_whisper.audio import load_audio as load_mlx_audio
@@ -1627,10 +1778,12 @@ def run_packaged_mlx_whisper_worker() -> None:
                 source_segments,
                 len(audio) / SAMPLE_RATE,
             )
+            speech_detector: dict[str, str] = {}
             speech_segments = _detect_speech_in_mlx_gaps(
                 audio,
                 SAMPLE_RATE,
                 uncovered_gaps,
+                detector=speech_detector,
             )
             result = _recover_mlx_speech_gaps(
                 dict(result),
@@ -1638,6 +1791,7 @@ def run_packaged_mlx_whisper_worker() -> None:
                 SAMPLE_RATE,
                 speech_segments,
                 lambda clip: transcribe_clip(clip, word_timestamps=True),
+                speech_detector=speech_detector.get("backend", ""),
             )
 
             # Audit brief internal holes separately. Natural pauses and music
@@ -1665,6 +1819,18 @@ def run_packaged_mlx_whisper_worker() -> None:
                 short_speech,
                 lambda clip: transcribe_clip(clip, word_timestamps=True),
             )
+            def decode_quantity_window(first: int, last: int) -> dict[str, Any]:
+                if request.get("review_audio_path"):
+                    offset = round(request.get("review_offset_ms", 0) * SAMPLE_RATE / 1000)
+                    clip = read_source_window(
+                        request["review_audio_path"], first + offset, last + offset, SAMPLE_RATE
+                    )
+                else:
+                    clip = audio[first:last]
+                return transcribe_clip(clip, word_timestamps=True)
+
+            result = review_quantities(result, len(audio), SAMPLE_RATE, decode_quantity_window)
+            result = review_long_amounts(result, len(audio), SAMPLE_RATE, decode_quantity_window)
         except Exception as exc:
             raise RuntimeError("MLX speech-coverage recovery failed") from exc
 
@@ -1744,29 +1910,6 @@ def _segments_for_alignment(result: dict) -> list[dict]:
     return segments
 
 
-_SMALL_NUMBERS = (
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
-    "thirteen",
-    "fourteen",
-    "fifteen",
-    "sixteen",
-    "seventeen",
-    "eighteen",
-    "nineteen",
-)
-_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
 _UNIT_NAMES = {
     "hp": "horsepower",
     "mph": "miles per hour",
@@ -2271,46 +2414,6 @@ def _subtract_language_ranges(
     return [(part_start, part_end) for part_start, part_end in remaining if part_end > part_start]
 
 
-def _integer_to_english(value: int) -> str:
-    if value < 0:
-        return f"minus {_integer_to_english(-value)}"
-    if value < 20:
-        return _SMALL_NUMBERS[value]
-    if value < 100:
-        tens, remainder = divmod(value, 10)
-        return _TENS[tens] if not remainder else f"{_TENS[tens]} {_SMALL_NUMBERS[remainder]}"
-    if value < 1000:
-        hundreds, remainder = divmod(value, 100)
-        result = f"{_SMALL_NUMBERS[hundreds]} hundred"
-        return result if not remainder else f"{result} {_integer_to_english(remainder)}"
-    for scale, name in ((1_000_000_000, "billion"), (1_000_000, "million"), (1000, "thousand")):
-        if value >= scale:
-            leading, remainder = divmod(value, scale)
-            result = f"{_integer_to_english(leading)} {name}"
-            return result if not remainder else f"{result} {_integer_to_english(remainder)}"
-    return " ".join(_SMALL_NUMBERS[int(digit)] for digit in str(value))
-
-
-def _number_to_english(value: str, *, allow_year: bool = True) -> str | None:
-    compact = value.replace(",", "")
-    if not re.fullmatch(r"\d+(?:\.\d+)?", compact):
-        return None
-    if "." in compact:
-        whole, fraction = compact.split(".", 1)
-        return f"{_integer_to_english(int(whole))} point {' '.join(_SMALL_NUMBERS[int(d)] for d in fraction)}"
-    number = int(compact)
-    if allow_year and len(compact) == 4 and 1900 <= number <= 2099:
-        first, second = divmod(number, 100)
-        if second == 0:
-            return f"{_integer_to_english(first)} hundred"
-        if number < 2000:
-            return f"{_integer_to_english(first)} {_integer_to_english(second)}"
-        if number < 2010:
-            return f"two thousand {_integer_to_english(second)}"
-        return f"twenty {_integer_to_english(second)}"
-    return _integer_to_english(number)
-
-
 def _spoken_token(token: str) -> str:
     """Return deterministic English speech text for one display token."""
     leading = re.match(r"^[\(\[\{\"']*", token).group(0)  # type: ignore[union-attr]
@@ -2330,14 +2433,14 @@ def _spoken_token(token: str) -> str:
     if tire:
         hundreds, remainder = divmod(tire.width, 100)
         if remainder == 0:
-            width = f"{_integer_to_english(hundreds)} hundred"
+            width = f"{integer_to_english(hundreds)} hundred"
         elif remainder < 10:
-            width = f"{_integer_to_english(hundreds)} oh {_integer_to_english(remainder)}"
+            width = f"{integer_to_english(hundreds)} oh {integer_to_english(remainder)}"
         else:
-            width = f"{_integer_to_english(hundreds)} {_integer_to_english(remainder)}"
+            width = f"{integer_to_english(hundreds)} {integer_to_english(remainder)}"
         return finish(
-            f"{width} {_integer_to_english(tire.aspect)} "
-            f"{' '.join(tire.construction)} {_integer_to_english(tire.rim)}"
+            f"{width} {integer_to_english(tire.aspect)} "
+            f"{' '.join(tire.construction)} {integer_to_english(tire.rim)}"
         )
 
     if core == "&":
@@ -2361,8 +2464,8 @@ def _spoken_token(token: str) -> str:
         re.IGNORECASE,
     )
     if currency_range:
-        left = _number_to_english(currency_range.group(2), allow_year=False)
-        right = _number_to_english(currency_range.group(3), allow_year=False)
+        left = number_to_english(currency_range.group(2), allow_year=False)
+        right = number_to_english(currency_range.group(3), allow_year=False)
         magnitude = magnitude_names.get((currency_range.group(4) or "").lower(), "")
         parts = [left, "to", right, magnitude, currency_names[currency_range.group(1)]]
         return finish(" ".join(part for part in parts if part))
@@ -2373,28 +2476,28 @@ def _spoken_token(token: str) -> str:
         re.IGNORECASE,
     )
     if currency_magnitude:
-        amount = _number_to_english(currency_magnitude.group(2), allow_year=False)
+        amount = number_to_english(currency_magnitude.group(2), allow_year=False)
         magnitude = magnitude_names[currency_magnitude.group(3).lower()]
         return finish(f"{amount} {magnitude} {currency_names[currency_magnitude.group(1)]}")
 
     currency = re.fullmatch(r"([\$£€])(\d[\d,]*(?:\.\d+)?)", core)
     if currency:
-        amount = _number_to_english(currency.group(2), allow_year=False)
+        amount = number_to_english(currency.group(2), allow_year=False)
         return finish(f"{amount} {currency_names[currency.group(1)]}")
 
     percent = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)%", core)
     if percent:
-        return finish(f"{_number_to_english(percent.group(1), allow_year=False)} percent")
+        return finish(f"{number_to_english(percent.group(1), allow_year=False)} percent")
 
     number_range = re.fullmatch(r"(\d+(?:\.\d+)?)[-–](\d+(?:\.\d+)?)", core)
     if number_range:
-        left = _number_to_english(number_range.group(1), allow_year=False)
-        right = _number_to_english(number_range.group(2), allow_year=False)
+        left = number_to_english(number_range.group(1), allow_year=False)
+        right = number_to_english(number_range.group(2), allow_year=False)
         return finish(f"{left} to {right}")
 
     number_unit = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)([A-Za-z]+)", core)
     if number_unit:
-        number = _number_to_english(number_unit.group(1), allow_year=False)
+        number = number_to_english(number_unit.group(1), allow_year=False)
         unit = number_unit.group(2)
         spoken_unit = _UNIT_NAMES.get(unit.lower())
         if spoken_unit:
@@ -2405,10 +2508,10 @@ def _spoken_token(token: str) -> str:
     model_name = re.fullmatch(r"([A-Za-z]{1,3})(\d+)", core)
     if model_name:
         letters = " ".join(model_name.group(1).upper())
-        number = _number_to_english(model_name.group(2), allow_year=False)
+        number = number_to_english(model_name.group(2), allow_year=False)
         return finish(f"{letters} {number}")
 
-    number = _number_to_english(core)
+    number = number_to_english(core)
     if number:
         return finish(number)
 
@@ -2894,11 +2997,150 @@ def _make_word_segment(
     )
 
 
+def _native_word_units(
+    words: list[dict], previous_segment: ASRDataSeg | None = None
+) -> list[dict]:
+    """Keep unspaced numeric and hyphenated MLX fragments on one word timeline."""
+    units: list[dict] = []
+    for token in words:
+        raw = str(token.get("word") or token.get("text") or "")
+        stem = _word_text(units[-1]) if units else ""
+        joined_number = re.fullmatch(r"[.,]\d+[.,!?]?", raw) and re.fullmatch(
+            r"[+-]?[$€£¥]?\d+(?:,\d{3})*", stem
+        )
+        joined_compound = re.match(r"^-[A-Za-z]", raw) and re.fullmatch(
+            r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", stem
+        )
+        if (
+            units
+            and (joined_number or joined_compound)
+            and _word_has_timing(units[-1])
+            and _word_has_timing(token)
+            and -0.05 <= float(token["start"]) - float(units[-1]["end"]) <= 0.2
+        ):
+            previous = units[-1]
+            previous.update(word=stem + raw, end=max(previous["end"], token["end"]))
+            if previous.get("probability") is not None and token.get("probability") is not None:
+                previous["probability"] = min(previous["probability"], token["probability"])
+        else:
+            units.append(dict(token))
+
+    # At MLX segment boundaries the last word can be emitted again without
+    # a single frame. Do not manufacture time for a repeated boundary token
+    # or a near-zero-confidence fragment. Keep repetitions with their own time.
+    if units and previous_segment is not None:
+        first = units[0]
+        probability = first.get("probability")
+        if (
+            _word_has_timing(first)
+            and first["start"] == first["end"]
+            and round(first["start"] * 1000) == previous_segment.end_time
+            and (
+                _word_text(first).casefold() == previous_segment.text.strip().casefold()
+                or (isinstance(probability, (int, float)) and probability < 0.05)
+            )
+        ):
+            return units[1:]
+    return units
+
+
+def _restore_native_segment_times(aligned: dict, original: dict) -> dict:
+    """Backtracking can fail for one short utterance in a successful batch."""
+
+    def key(segment: dict) -> tuple:
+        return segment.get("start"), segment.get("end"), str(segment.get("text") or "").strip()
+
+    native = {
+        key(s): s["words"]
+        for s in original.get("segments") or []
+        if isinstance(s, dict) and s.get("words") and _word_has_timing(s)
+    }
+    segments = []
+    changed = False
+    for segment in aligned.get("segments") or []:
+        identity = key(segment)
+        words = native.get(identity)
+        if (
+            words
+            and not any(_word_has_timing(w) for w in segment.get("words") or [])
+            and all(isinstance(w, dict) and _word_has_timing(w) for w in words)
+            and any(w["end"] > w["start"] for w in words)
+            and "".join(_word_text(w) for w in words) == "".join(identity[2].split())
+        ):
+            segment = {**segment, "words": words, "chars": [], "alignment_skipped": True}
+            changed = True
+        segments.append(segment)
+    if not changed:
+        return aligned
+    return {
+        **aligned,
+        "segments": segments,
+        "word_segments": [w for seg in segments for w in seg.get("words") or []],
+    }
+
+
+def _repair_collapsed_word_times(
+    words: list[ASRDataSeg], segment_start: float | None, segment_end: float | None
+) -> None:
+    """Keep consecutive words mapped to one frame before duration clipping.
+
+    Stay inside this utterance. Use free space first. At a shared boundary,
+    borrow at most half of either touching word, never moving its outer edge.
+    """
+
+    def retime(item: ASRDataSeg, start: int, end: int) -> None:
+        word = item.words[0]
+        item.start_time = word.start_time = start
+        item.end_time = word.end_time = end
+        item.timing_source = word.timing_source = "estimated"
+
+    i = 0
+    while i < len(words):
+        anchor = words[i].start_time
+        if words[i].end_time != anchor:
+            i += 1
+            continue
+        first = i
+        while i < len(words) and words[i].start_time == words[i].end_time == anchor:
+            i += 1
+        count = i - first
+        previous = words[first - 1] if first else None
+        following = words[i] if i < len(words) else None
+        left = previous.end_time if previous else round((segment_start or 0) * 1000)
+        right = following.start_time if following else (
+            round(segment_end * 1000) if segment_end is not None else anchor
+        )
+        if not left <= anchor <= right:
+            continue
+        # Avoid stretching short words across long pauses.
+        budget = 80 * count
+        start, end = max(left, anchor - budget), min(right, anchor + budget)
+        if end - start < count:
+            if previous and left == anchor:
+                start -= min(budget, (anchor - previous.start_time) // 2)
+            if following and right == anchor:
+                end += min(budget, (following.end_time - anchor) // 2)
+        if end - start < count:
+            continue
+        if previous and start < left:
+            retime(previous, previous.start_time, start)
+        if following and end > right:
+            retime(following, end, following.end_time)
+        for index, item in enumerate(words[first:i]):
+            retime(
+                item,
+                start + (end - start) * index // count,
+                start + (end - start) * (index + 1) // count,
+            )
+
+
 def _words_to_segments(
     words: list[dict],
     segment_start: float | None = None,
     segment_end: float | None = None,
     language_code: str = "",
+    *,
+    timing_source: TimestampSource = "forced_alignment",
 ) -> list[ASRDataSeg]:
     output: list[ASRDataSeg] = []
     pending: list[dict] = []
@@ -2926,14 +3168,14 @@ def _words_to_segments(
                 pending = []
             start_ms = max(0, int(round(start * 1000)))
             end_ms = max(start_ms, int(round(end * 1000)))
-            score = word.get("score")
+            score = word.get("probability") if timing_source == "native" else word.get("score")
             confidence = float(score) if isinstance(score, (int, float)) else None
             output.append(
                 _make_word_segment(
                     text,
                     start_ms,
                     end_ms,
-                    timing_source="forced_alignment",
+                    timing_source=timing_source,
                     confidence=confidence,
                     language_code=str(word.get("language") or language_code),
                 )
@@ -2952,10 +3194,147 @@ def _words_to_segments(
                 language_code,
             )
 
+    if timing_source == "native":
+        _repair_collapsed_word_times(output, segment_start, segment_end)
     return output
 
 
-class WhisperXASR(BaseASR):
+class MLXWorker:
+    """Process boundary shared by native macOS ASR engines."""
+
+    language: str | None
+    cancel_event: Any
+    review_audio_path: str | None = None
+    review_offset_ms: int = 0
+    dialogue_request: dict | None = None
+
+    def _run_mlx_process(
+        self,
+        audio_path: str,
+        mlx_model_path: str,
+        callback: Callable[[int, str], None],
+        *,
+        transcribe2: bool = False,
+        reviewer: str = "",
+        review_short_gaps: bool = True,
+    ) -> dict:
+        """Decode MLX audio in a child process without starving the desktop backend."""
+        label = "Transcribe 2" if transcribe2 else "MLX Whisper"
+        segment_callback = getattr(self, "segment_callback", None)
+        with tempfile.TemporaryDirectory(prefix="subforge-mlx-worker-") as temp_path:
+            temp_dir = Path(temp_path)
+            request_path = temp_dir / "request.json"
+            output_path = temp_dir / "output.json"
+            log_path = temp_dir / "worker.log"
+            request = {
+                "audio": audio_path,
+                "model": mlx_model_path,
+                "language": self.language or "",
+                "word_timestamps": getattr(self, "need_word_time_stamp", True),
+            }
+            if transcribe2:
+                request.update(
+                    operation="transcribe2",
+                    reviewer=reviewer,
+                    review_short_gaps=review_short_gaps,
+                    preview=bool(segment_callback),
+                )
+                if getattr(self, "dialogue_request", None) and review_short_gaps:
+                    request["dialogue"] = self.dialogue_request
+            if getattr(self, "review_audio_path", None):
+                request.update(
+                    review_audio_path=self.review_audio_path, review_offset_ms=self.review_offset_ms
+                )
+            _atomic_json_write(request_path, request)
+            env = os.environ.copy()
+            env.update(
+                {
+                    _MLX_WORKER_FLAG: "1",
+                    _MLX_WORKER_REQUEST: str(request_path),
+                    _MLX_WORKER_OUTPUT: str(output_path),
+                }
+            )
+            command = (
+                [sys.executable]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "subforge.core.asr.mlx_worker"]
+            )
+            started_at = time.monotonic()
+            last_status_second = -1
+            with log_path.open("w", encoding="utf-8") as log_file:
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
+                preview_reader = log_path.open("r", encoding="utf-8", errors="replace")
+                preview_buffer = ""
+                preview_segments: list[ASRDataSeg] = []
+
+                def publish_new_preview_lines(*, include_tail: bool = False) -> None:
+                    nonlocal preview_buffer
+                    preview_buffer += preview_reader.read()
+                    lines = preview_buffer.split("\n")
+                    preview_buffer = "" if include_tail else lines.pop()
+                    if transcribe2:
+                        for line in lines:
+                            if line.startswith("SUBFORGE_T2_PROGRESS "):
+                                _, percent, message = line.split(" ", 2)
+                                callback(int(percent), message)
+                    parsed = _parse_mlx_preview_lines(lines)
+                    if not parsed:
+                        return
+                    preview_segments.extend(parsed)
+                    if segment_callback:
+                        segment_callback(ASRData(list(preview_segments)))
+
+                try:
+                    while process.poll() is None:
+                        if self.cancel_event is not None and self.cancel_event.is_set():
+                            raise RuntimeError(f"{label} transcription was cancelled")
+                        elapsed = int(time.monotonic() - started_at)
+                        if not transcribe2 and elapsed // 5 != last_status_second // 5:
+                            callback(
+                                20,
+                                f"MLX Whisper is transcribing ({elapsed // 60}:{elapsed % 60:02d})...",
+                            )
+                            last_status_second = elapsed
+                        if segment_callback or transcribe2:
+                            publish_new_preview_lines()
+                        time.sleep(0.2)
+                    if segment_callback or transcribe2:
+                        publish_new_preview_lines(include_tail=True)
+                finally:
+                    preview_reader.close()
+                    _stop_worker_process(process)
+
+            payload: dict[str, Any] | None = None
+            if output_path.is_file():
+                try:
+                    payload = json.loads(output_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+            if process.returncode != 0 or not payload or not payload.get("ok"):
+                detail = str((payload or {}).get("error") or "").strip()
+                if not detail:
+                    detail = _worker_log_tail(log_path)
+                suffix = f": {detail}" if detail else ""
+                raise RuntimeError(
+                    f"{label} worker exited with code {process.returncode}{suffix}"
+                )
+            result = payload.get("data")
+            if not isinstance(result, dict):
+                raise RuntimeError(f"{label} worker returned invalid transcription data")
+            logger.info(
+                f"{label} worker completed in %.1fs",
+                time.monotonic() - started_at,
+            )
+            return result
+
+
+class WhisperXASR(MLXWorker, BaseASR):
     """Platform-native Whisper transcription followed by WhisperX alignment.
 
     Apple Silicon uses MLX Whisper. Other platforms use WhisperX's
@@ -2978,17 +3357,23 @@ class WhisperXASR(BaseASR):
         cancel_event: Any = None,
         use_cache: bool = False,
         need_word_time_stamp: bool = True,
+        review_audio_path: str | None = None,
+        review_offset_ms: int = 0,
     ):
-        super().__init__(audio_input, use_cache, need_word_time_stamp)
+        super().__init__(audio_input, use_cache and not review_audio_path, need_word_time_stamp)
+        self.review_audio_path = review_audio_path
+        self.review_offset_ms = review_offset_ms
         self.uses_mlx = platform.system() == "Darwin" and platform.machine() == "arm64"
         self.model_dir = model_dir or str(MODEL_PATH)
-        requested_model = whisper_model or (default_mlx_model() if self.uses_mlx else "large-v3")
+        requested_model = whisper_model or "large-v3"
         if not self.uses_mlx:
             local_model = find_faster_whisper_model_dir(requested_model, self.model_dir)
             if local_model is not None:
                 requested_model = str(local_model)
         self.whisper_model = requested_model
-        self.mlx_model = _mlx_model_repo(self.whisper_model) if self.uses_mlx else ""
+        self.mlx_model = (
+            resolve_mlx_model(self.whisper_model, self.model_dir) if self.uses_mlx else ""
+        )
         self.language = _normalize_language(language)
         if self.uses_mlx:
             self.transcribe_device = "mlx"
@@ -2998,7 +3383,7 @@ class WhisperXASR(BaseASR):
                 device, compute_type
             )
         self.align_device = _normalize_align_device(device)
-        self.align_model = _normalize_align_model(align_model)
+        self.align_model = normalize_alignment_model(align_model)
         self.batch_size = max(1, int(batch_size or 4))
         self.segment_callback = segment_callback
         self.missing_alignment_model_callback = missing_alignment_model_callback
@@ -3022,6 +3407,8 @@ class WhisperXASR(BaseASR):
         if not candidates:
             return 0
         self._raise_if_cancelled("compound number alignment")
+        if getattr(self, "model_dir", None) and not self._alignment_available("en"):
+            return 0
         import whisperx.alignment as alignment
         from whisperx.audio import load_audio
 
@@ -3084,152 +3471,52 @@ class WhisperXASR(BaseASR):
             repaired += 1
         return repaired
 
-    def _transcribe_mlx_in_worker(
-        self,
-        audio_path: str,
-        mlx_model_path: str,
-        callback: Callable[[int, str], None],
-    ) -> dict:
-        """Decode MLX audio in a child process without starving the desktop backend."""
-        segment_callback = getattr(self, "segment_callback", None)
-        with tempfile.TemporaryDirectory(prefix="subforge-mlx-worker-") as temp_path:
-            temp_dir = Path(temp_path)
-            request_path = temp_dir / "request.json"
-            output_path = temp_dir / "output.json"
-            log_path = temp_dir / "worker.log"
-            _atomic_json_write(
-                request_path,
-                {
-                    "audio": audio_path,
-                    "model": mlx_model_path,
-                    "language": self.language or "",
-                    "word_timestamps": getattr(self, "need_word_time_stamp", True),
-                },
+    def _transcribe_mlx_in_worker(self, audio_path: str, mlx_model_path: str, callback) -> dict:
+        result = self._run_mlx_process(audio_path, mlx_model_path, callback)
+        recovered_gaps = result.get("speech_gap_recovery") or []
+        if recovered_gaps:
+            logger.warning(
+                "Recovered %d VAD-confirmed speech gaps after long-form MLX decoding: %s",
+                len(recovered_gaps),
+                [
+                    f"{float(item['start']):.1f}-{float(item['end']):.1f}s"
+                    for item in recovered_gaps
+                ],
             )
-            env = os.environ.copy()
-            env.update(
-                {
-                    _MLX_WORKER_FLAG: "1",
-                    _MLX_WORKER_REQUEST: str(request_path),
-                    _MLX_WORKER_OUTPUT: str(output_path),
-                }
+            callback(32, f"Recovered {len(recovered_gaps)} missed speech section(s)...")
+        short_recoveries = result.get("short_speech_gap_recovery") or []
+        if short_recoveries:
+            logger.warning(
+                "Recovered %d short speech omission(s) by dual-context consensus: %s",
+                len(short_recoveries),
+                [
+                    {
+                        "window": f"{float(item['start']):.1f}-{float(item['end']):.1f}s",
+                        "text": str(item.get("text") or ""),
+                    }
+                    for item in short_recoveries
+                ],
             )
-            command = (
-                [sys.executable]
-                if getattr(sys, "frozen", False)
-                else [sys.executable, "-m", "subforge.core.asr.mlx_worker"]
+            callback(33, f"Recovered {len(short_recoveries)} short speech omission(s)...")
+        sparse_recoveries = result.get("sparse_segment_recovery") or []
+        if sparse_recoveries:
+            logger.warning(
+                "Re-decoded %d under-transcribed MLX spans: %s",
+                len(sparse_recoveries),
+                [
+                    {
+                        "window": f"{float(item['start']):.1f}-{float(item['end']):.1f}s",
+                        "before": int(item["original_units"]),
+                        "after": int(item["recovered_units"]),
+                    }
+                    for item in sparse_recoveries
+                ],
             )
-            started_at = time.monotonic()
-            last_status_second = -1
-            with log_path.open("w", encoding="utf-8") as log_file:
-                process = subprocess.Popen(
-                    command,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                )
-                preview_reader = log_path.open("r", encoding="utf-8", errors="replace")
-                preview_buffer = ""
-                preview_segments: list[ASRDataSeg] = []
-
-                def publish_new_preview_lines(*, include_tail: bool = False) -> None:
-                    nonlocal preview_buffer
-                    preview_buffer += preview_reader.read()
-                    lines = preview_buffer.split("\n")
-                    preview_buffer = "" if include_tail else lines.pop()
-                    parsed = _parse_mlx_preview_lines(lines)
-                    if not parsed:
-                        return
-                    preview_segments.extend(parsed)
-                    if segment_callback:
-                        segment_callback(ASRData(list(preview_segments)))
-
-                try:
-                    while process.poll() is None:
-                        if self.cancel_event is not None and self.cancel_event.is_set():
-                            raise RuntimeError("MLX Whisper transcription was cancelled")
-                        elapsed = int(time.monotonic() - started_at)
-                        if elapsed // 5 != last_status_second // 5:
-                            callback(
-                                20,
-                                f"MLX Whisper is transcribing ({elapsed // 60}:{elapsed % 60:02d})...",
-                            )
-                            last_status_second = elapsed
-                        if segment_callback:
-                            publish_new_preview_lines()
-                        time.sleep(0.2)
-                    if segment_callback:
-                        publish_new_preview_lines(include_tail=True)
-                finally:
-                    preview_reader.close()
-                    _stop_worker_process(process)
-
-            payload: dict[str, Any] | None = None
-            if output_path.is_file():
-                try:
-                    payload = json.loads(output_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    pass
-            if process.returncode != 0 or not payload or not payload.get("ok"):
-                detail = str((payload or {}).get("error") or "").strip()
-                if not detail:
-                    detail = _worker_log_tail(log_path)
-                suffix = f": {detail}" if detail else ""
-                raise RuntimeError(
-                    f"MLX Whisper worker exited with code {process.returncode}{suffix}"
-                )
-            result = payload.get("data")
-            if not isinstance(result, dict):
-                raise RuntimeError("MLX Whisper worker returned invalid transcription data")
-            logger.info(
-                "MLX Whisper worker completed in %.1fs",
-                time.monotonic() - started_at,
+            callback(
+                33,
+                f"Recovered {len(sparse_recoveries)} under-transcribed section(s)...",
             )
-            recovered_gaps = result.get("speech_gap_recovery") or []
-            if recovered_gaps:
-                logger.warning(
-                    "Recovered %d VAD-confirmed speech gaps after long-form MLX decoding: %s",
-                    len(recovered_gaps),
-                    [
-                        f"{float(item['start']):.1f}-{float(item['end']):.1f}s"
-                        for item in recovered_gaps
-                    ],
-                )
-                callback(32, f"Recovered {len(recovered_gaps)} missed speech section(s)...")
-            short_recoveries = result.get("short_speech_gap_recovery") or []
-            if short_recoveries:
-                logger.warning(
-                    "Recovered %d short speech omission(s) by dual-context consensus: %s",
-                    len(short_recoveries),
-                    [
-                        {
-                            "window": f"{float(item['start']):.1f}-{float(item['end']):.1f}s",
-                            "text": str(item.get("text") or ""),
-                        }
-                        for item in short_recoveries
-                    ],
-                )
-                callback(33, f"Recovered {len(short_recoveries)} short speech omission(s)...")
-            sparse_recoveries = result.get("sparse_segment_recovery") or []
-            if sparse_recoveries:
-                logger.warning(
-                    "Re-decoded %d under-transcribed MLX spans: %s",
-                    len(sparse_recoveries),
-                    [
-                        {
-                            "window": f"{float(item['start']):.1f}-{float(item['end']):.1f}s",
-                            "before": int(item["original_units"]),
-                            "after": int(item["recovered_units"]),
-                        }
-                        for item in sparse_recoveries
-                    ],
-                )
-                callback(
-                    33,
-                    f"Recovered {len(sparse_recoveries)} under-transcribed section(s)...",
-                )
-            return result
+        return result
 
     def _classify_mlx_ranges_in_worker(
         self,
@@ -3329,18 +3616,7 @@ class WhisperXASR(BaseASR):
         return str(audio_path)
 
     def _resolve_align_model_name(self, language_code: str) -> str | None:
-        normalized_language = _normalize_language(language_code)
-        if self.align_model and self.align_model != DEFAULT_EN_ALIGN_MODEL:
-            return self.align_model
-        if self.align_model == DEFAULT_EN_ALIGN_MODEL:
-            if normalized_language == "en":
-                return DEFAULT_EN_ALIGN_MODEL
-            logger.info(
-                "Ignoring English-only forced alignment model for language=%s",
-                normalized_language,
-            )
-        default_model = alignment_model_for_language(normalized_language)
-        return default_model.model_name if default_model else None
+        return resolve_alignment_model(language_code, self.align_model)
 
     def _run(
         self,
@@ -3464,9 +3740,7 @@ class WhisperXASR(BaseASR):
         )
         callback(65, "Loading forced alignment model...")
         align_model_name = self._resolve_align_model_name(language_code)
-        align_spec = next(
-            (spec for spec in ALIGNMENT_MODELS if spec.model_name == align_model_name), None
-        )
+        align_spec = ALIGNMENT_MODEL_BY_NAME.get(align_model_name or "")
         if align_spec is not None and not is_alignment_model_ready(align_spec, self.model_dir):
             raise RuntimeError(
                 f"The {align_spec.language_name} forced alignment model is not "
@@ -3541,6 +3815,100 @@ class WhisperXASR(BaseASR):
         aligned["align_model"] = align_model_name or ""
 
         return aligned
+
+    def refine_recovered_word_times(self, words, samples, bounds, callback, *, activity=None):
+        """Realign a short, corroborated utterance with room for its last phoneme."""
+        import numpy as np
+
+        if not self.uses_mlx or not all(s.language_code == "en" for s in words):
+            return
+        if getattr(self, "model_dir", None) and not self._alignment_available("en"):
+            return False
+        install_whisperx_runtime_stubs()
+        import whisperx.alignment as alignment
+
+        text = " ".join(s.text for s in words)
+        votes = []
+        windows = set()
+        onset, offset = activity or (words[0].start_time, words[-1].end_time)
+        for lead, tail in ((250, 600), (400, 800)):
+            start = max(bounds[0], onset - lead)
+            end = min(bounds[1], offset + tail)
+            if end <= start or (start, end) in windows:
+                return False
+            windows.add((start, end))
+            window = samples[start * 16 : end * 16]
+            result = {"segments": [{"text": text, "start": 0, "end": len(window) / 16000}]}
+            aligned = self._align_result(result, window, "en", callback, alignment)
+            timed = aligned.get("word_segments", [])
+            if len(timed) != len(words):
+                return False
+            timing = []
+            for segment, item in zip(words, timed):
+                if (
+                    item.get("word", "").strip() != segment.text.strip()
+                    or "start" not in item
+                    or "end" not in item
+                ):
+                    return False
+                a, b = (start + round(item[k] * 1000) for k in ("start", "end"))
+                score = float(item.get("score", 0))
+                if not start <= a < b <= end or not np.isfinite(score):
+                    return False
+                timing.append((a, b, score))
+            votes.append(timing)
+
+        updates = []
+        supported = 0
+        for segment, (a, b, score), (a2, b2, score2) in zip(words, *votes):
+            if activity and segment is not words[0] and segment is not words[-1]:
+                # The speaker detector questions only the exterior boundaries.
+                # Keep the original alignment of the interior words.
+                if updates and segment.start_time < updates[-1][1]:
+                    return False
+                updates.append((segment.start_time, segment.end_time, None))
+                continue
+            stable = max(abs(a2 - a), abs(b2 - b)) <= 80 and min(score, score2) >= 0.35
+            if not stable:
+                if activity:
+                    return False
+                # Forced alignment can fit the edges of an unspoken word to
+                # laughter. Timing agreement alone cannot validate that word.
+                if score * score2 < 0.12**2:
+                    return False
+                # Keep the existing consensus time for a weak word only when
+                # one padded alignment independently fits both of its edges.
+                if (
+                    min(
+                        max(abs(x - segment.start_time), abs(y - segment.end_time))
+                        for x, y in ((a, b), (a2, b2))
+                    )
+                    > 100
+                ):
+                    return False
+                a, b, score = segment.start_time, segment.end_time, None
+            else:
+                supported += 1
+            if abs(a - segment.start_time) > 550 and not (
+                activity and segment is words[0] and segment.start_time < a <= onset + 500
+            ):
+                return False
+            if abs(b - segment.end_time) > 550 and not (
+                activity and segment is words[-1] and offset - 650 <= b < segment.end_time
+            ):
+                return False
+            if updates and a < updates[-1][1]:
+                return False
+            updates.append((a, b, score))
+        if not activity and (supported < 2 or 2 * supported < len(words)):
+            return False
+        for segment, (a, b, score) in zip(words, updates):
+            segment.start_time, segment.end_time = a, b
+            word = segment.words[0]
+            word.start_time, word.end_time = a, b
+            if score is not None:
+                word.alignment_score = score
+        return True
 
     def _detect_mlx_language_ranges(
         self,
@@ -4053,6 +4421,14 @@ class WhisperXASR(BaseASR):
                 return ranges, unsupported_languages | missing_languages
             raise RuntimeError(f"Unsupported alignment model decision: {decision}")
 
+    def _alignment_available(self, language: str) -> bool:
+        name = self._resolve_align_model_name(language)
+        if not name:
+            return False
+        spec = ALIGNMENT_MODEL_BY_NAME.get(name)
+        # User-provided custom aligners have their own local path or repo id.
+        return spec is None or is_alignment_model_ready(spec, self.model_dir)
+
     def _align_multilingual_result(
         self,
         result: dict,
@@ -4070,36 +4446,49 @@ class WhisperXASR(BaseASR):
             language = str(segment.get("language") or primary_language).lower()
             grouped.setdefault(language, []).append(segment)
 
-        skip_alignment_languages = skip_alignment_languages or set()
-        if len(grouped) <= 1 and not (set(grouped) & skip_alignment_languages):
-            return self._align_result(
-                result,
-                audio,
-                primary_language,
-                callback,
-                whisperx_alignment,
-            )
+        skip_alignment_languages = set(skip_alignment_languages or ())
+
+        def align_or_native(payload: dict, language: str) -> dict:
+            # Missing optional aligners must never discard a completed local
+            # transcription. Preserve any user decision already made for auto mode.
+            use_native = language in skip_alignment_languages
+            mlx = getattr(self, "uses_mlx", False)
+            if not use_native and mlx:
+                use_native = not self._alignment_available(language)
+            if not use_native:
+                try:
+                    aligned = self._align_result(
+                        payload, audio, language, callback, whisperx_alignment
+                    )
+                    return _restore_native_segment_times(aligned, payload) if mlx else aligned
+                except Exception:
+                    self._raise_if_cancelled("forced alignment")
+                    if not mlx or not any(s.get("words") for s in payload["segments"]):
+                        raise
+                    logger.warning(
+                        "Alignment failed for %s; using native MLX timing", language, exc_info=True
+                    )
+            callback(65, f"{language} 使用原生时间轴，保留已识别的语音")
+            return {
+                **payload,
+                "segments": [
+                    {**seg, "language": language, "alignment_skipped": True}
+                    for seg in payload["segments"]
+                ],
+                "language": language,
+                "align_model": "",
+                "word_segments": [w for seg in payload["segments"] for w in seg.get("words") or []],
+            }
+
+        if len(grouped) <= 1:
+            return align_or_native(result, next(iter(grouped), primary_language))
 
         aligned_segments: list[dict] = []
         aligned_words: list[dict] = []
         align_models: dict[str, str] = {}
         for language, segments in grouped.items():
             self._raise_if_cancelled(f"{language} alignment")
-            if language in skip_alignment_languages:
-                aligned_segments.extend(
-                    {**segment, "language": language, "alignment_skipped": True}
-                    for segment in segments
-                )
-                align_models[language] = ""
-                continue
-            callback(65, f"Loading {language} forced alignment model...")
-            aligned = self._align_result(
-                {"segments": segments},
-                audio,
-                language,
-                callback,
-                whisperx_alignment,
-            )
+            aligned = align_or_native({"segments": segments, "language": language}, language)
             align_models[language] = str(aligned.get("align_model") or "")
             for segment in aligned.get("segments") or []:
                 if isinstance(segment, dict):
@@ -4161,6 +4550,8 @@ class WhisperXASR(BaseASR):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             audio_path = self._write_audio_to_temp(tmp_dir)
+            if not is_valid_mlx_model_dir(self.mlx_model):
+                raise RuntimeError("Whisper 主模型缺失或文件不完整，请先下载或选择已安装的模型")
             mlx_model_path = _prepare_mlx_model_path(self.mlx_model, tmp_dir)
             callback(20, "Transcribing with MLX Whisper...")
             logger.info(
@@ -4168,11 +4559,6 @@ class WhisperXASR(BaseASR):
                 mlx_model_path,
                 self.align_device,
             )
-            if not Path(mlx_model_path).exists() and "/" not in mlx_model_path:
-                logger.warning(
-                    "MLX Whisper model %s is not a local path. mlx-whisper may try to download it.",
-                    mlx_model_path,
-                )
             result = self._transcribe_mlx_in_worker(
                 audio_path,
                 mlx_model_path,
@@ -4235,7 +4621,8 @@ class WhisperXASR(BaseASR):
             callback(92, "Verifying speech coverage...")
             try:
                 critical_gaps = _audit_aligned_speech_coverage(
-                    aligned, audio, MLX_AUDIO_SAMPLE_RATE
+                    {**aligned, "confirmed_non_speech_ranges": native_result.get("confirmed_non_speech_ranges") or []},
+                    audio, MLX_AUDIO_SAMPLE_RATE,
                 )
             except Exception as exc:
                 raise RuntimeError("Final MLX speech-coverage audit failed") from exc
@@ -4306,7 +4693,8 @@ class WhisperXASR(BaseASR):
                                 skip_alignment_languages,
                             )
                             critical_gaps = _audit_aligned_speech_coverage(
-                                aligned, audio, MLX_AUDIO_SAMPLE_RATE
+                                {**aligned, "confirmed_non_speech_ranges": native_result.get("confirmed_non_speech_ranges") or []},
+                                audio, MLX_AUDIO_SAMPLE_RATE,
                             )
                     else:
                         ignored_foreign_gaps = [
@@ -4338,7 +4726,8 @@ class WhisperXASR(BaseASR):
                 )
                 if aligned.get("native_word_gap_recovery"):
                     critical_gaps = _audit_aligned_speech_coverage(
-                        aligned, audio, MLX_AUDIO_SAMPLE_RATE
+                        {**aligned, "confirmed_non_speech_ranges": native_result.get("confirmed_non_speech_ranges") or []},
+                        audio, MLX_AUDIO_SAMPLE_RATE,
                     )
                     if (
                         self.language is not None
@@ -4394,6 +4783,9 @@ class WhisperXASR(BaseASR):
                     )
                 ]
             aligned["coverage_issues"] = issues
+            aligned["confirmed_non_speech_ranges"] = list(
+                native_result.get("confirmed_non_speech_ranges") or []
+            )
             aligned["excluded_speech_ranges"] = (
                 foreign_language_speech_ranges
                 if self.language is not None and not hybrid_language_mode
@@ -4431,7 +4823,7 @@ class WhisperXASR(BaseASR):
                 if not isinstance(item, dict):
                     continue
                 words = item.get("words")
-                if not isinstance(words, list):
+                if not isinstance(words, list) or not words:
                     if item.get("alignment_skipped"):
                         text = str(item.get("text") or "").strip()
                         start = _float_seconds(item.get("start"))
@@ -4451,6 +4843,9 @@ class WhisperXASR(BaseASR):
                             )
                     continue
                 word_dicts = [word for word in words if isinstance(word, dict)]
+                native = bool(item.get("alignment_skipped") or item.get("native_word_fallback"))
+                if native:
+                    word_dicts = _native_word_units(word_dicts, segments[-1] if segments else None)
                 chars = item.get("chars")
                 word_dicts = _refine_words_with_char_alignments(
                     word_dicts,
@@ -4464,6 +4859,7 @@ class WhisperXASR(BaseASR):
                         segment_start,
                         segment_end,
                         str(item.get("language") or resp_data.get("language") or ""),
+                        timing_source="native" if native else "forced_alignment",
                     )
                 )
 
@@ -4519,6 +4915,8 @@ class WhisperXASR(BaseASR):
             "align_model": self.align_model or "auto",
             "batch_size": self.batch_size,
             "word": self.need_word_time_stamp,
-            "spoken_alignment_revision": 2,
+            "spoken_alignment_revision": 3,
         }
+        if self.uses_mlx and self.language in (None, "en"):
+            key["quantity_review_revision"] = 2
         return json.dumps(key, sort_keys=True)

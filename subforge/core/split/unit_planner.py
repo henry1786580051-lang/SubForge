@@ -89,6 +89,7 @@ def plan_syntax_units(
                 and p not in pauses
                 and not (
                     re.search(r"[,;:.!?]$", words[p - 1].text)
+                    or re.match(r"^so\s+(?:i|we|you|they|he|she|it|this|that)\b", right, re.I)
                     or re.match(r"^(?:and|but|because|if|when|where|to)\b", right, re.I)
                     or re.match(r"^as\s+(?:far|well|soon)\s+as\b", right, re.I)
                     or re.match(r"^(?:is|are|was|were)\s+that\b", right, re.I)

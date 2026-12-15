@@ -30,10 +30,22 @@ def normalize_state(value: object) -> dict:
         "can_inspect": data.get("can_inspect") is True,
         "inspector_open": data.get("inspector_open") is True,
         "running": data.get("running") is True,
+        **{
+            key: data.get(key) is True
+            for key in (
+                "modified",
+                "can_save",
+                "can_merge",
+                "compact",
+                "can_undo",
+                "can_redo",
+                "text_input",
+            )
+        },
+        "progress": min(100, max(0, data["progress"])) if type(data.get("progress")) is int else 0,
         "sidebar_collapsed": data.get("sidebar_collapsed") is True,
         "navigation": data.get("navigation")
-        if data.get("navigation")
-        in ("import", "transcribe", "subtitle", "llm-logs", "settings")
+        if data.get("navigation") in ("import", "transcribe", "subtitle", "llm-logs", "settings")
         else "import",
     }
 
@@ -112,10 +124,13 @@ def _window_material(AppKit: Any, content_class: Any):
 
 
 def _tone_window_material(AppKit: Any, content: Any):
-    dark = content.effectiveAppearance().bestMatchFromAppearancesWithNames_(
-        [AppKit.NSAppearanceNameAqua, AppKit.NSAppearanceNameDarkAqua]
-    ) == AppKit.NSAppearanceNameDarkAqua
-    rgb = (27, 31, 37) if dark else (246, 247, 249)
+    dark = (
+        content.effectiveAppearance().bestMatchFromAppearancesWithNames_(
+            [AppKit.NSAppearanceNameAqua, AppKit.NSAppearanceNameDarkAqua]
+        )
+        == AppKit.NSAppearanceNameDarkAqua
+    )
+    rgb = (31, 31, 34) if dark else (246, 246, 248)
     content.setWantsLayer_(True)
     content.layer().setBackgroundColor_(
         AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(
@@ -132,12 +147,14 @@ def _sync_toolbar_appearance(buttons: dict, appearance: Any):
 
 def _pin_edges(AppKit: Any, child: Any, parent: Any):
     child.setTranslatesAutoresizingMaskIntoConstraints_(False)
-    AppKit.NSLayoutConstraint.activateConstraints_([
-        child.leadingAnchor().constraintEqualToAnchor_(parent.leadingAnchor()),
-        child.trailingAnchor().constraintEqualToAnchor_(parent.trailingAnchor()),
-        child.topAnchor().constraintEqualToAnchor_(parent.topAnchor()),
-        child.bottomAnchor().constraintEqualToAnchor_(parent.bottomAnchor()),
-    ])
+    AppKit.NSLayoutConstraint.activateConstraints_(
+        [
+            child.leadingAnchor().constraintEqualToAnchor_(parent.leadingAnchor()),
+            child.trailingAnchor().constraintEqualToAnchor_(parent.trailingAnchor()),
+            child.topAnchor().constraintEqualToAnchor_(parent.topAnchor()),
+            child.bottomAnchor().constraintEqualToAnchor_(parent.bottomAnchor()),
+        ]
+    )
 
 
 def _workspace_panel(AppKit: Any, webview: Any):
@@ -164,9 +181,9 @@ def _layout_navigation(AppKit: Any, navigation: dict, collapsed: bool):
     inset = 0 if collapsed else 8
     for button, selection, _ in navigation.values():
         bounds = selection.bounds()
-        button.setFrame_(AppKit.NSMakeRect(
-            inset, 0, max(0, bounds.size.width - 2 * inset), bounds.size.height
-        ))
+        button.setFrame_(
+            AppKit.NSMakeRect(inset, 0, max(0, bounds.size.width - 2 * inset), bounds.size.height)
+        )
 
 
 def _navigation_classes(AppKit: Any, objc: Any):
@@ -178,12 +195,16 @@ def _navigation_classes(AppKit: Any, objc: Any):
             objc.super(SubForgeNavigationButton, self).updateTrackingAreas()
             for area in self.trackingAreas():
                 self.removeTrackingArea_(area)
-            self.addTrackingArea_(AppKit.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
-                AppKit.NSZeroRect,
-                AppKit.NSTrackingMouseEnteredAndExited | AppKit.NSTrackingActiveInKeyWindow
-                | AppKit.NSTrackingInVisibleRect,
-                self, None,
-            ))
+            self.addTrackingArea_(
+                AppKit.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+                    AppKit.NSZeroRect,
+                    AppKit.NSTrackingMouseEnteredAndExited
+                    | AppKit.NSTrackingActiveInKeyWindow
+                    | AppKit.NSTrackingInVisibleRect,
+                    self,
+                    None,
+                )
+            )
 
         def mouseEntered_(self, event):
             self.surface.hover(self.tag())
@@ -236,13 +257,16 @@ def _navigation_classes(AppKit: Any, objc: Any):
             start, started = self.motion
             progress = min(1, (time.monotonic() - started) / 0.20)
             eased = 1 - (1 - progress) ** 3
-            rect = AppKit.NSMakeRect(*[
-                a + (b - a) * eased for a, b in zip(
-                    (start.origin.x, start.origin.y, start.size.width, start.size.height),
-                    (target.origin.x, target.origin.y, target.size.width, target.size.height),
-                    strict=True,
-                )
-            ])
+            rect = AppKit.NSMakeRect(
+                *[
+                    a + (b - a) * eased
+                    for a, b in zip(
+                        (start.origin.x, start.origin.y, start.size.width, start.size.height),
+                        (target.origin.x, target.origin.y, target.size.width, target.size.height),
+                        strict=True,
+                    )
+                ]
+            )
             if progress >= 1:
                 self.motion = None
             return rect
@@ -301,12 +325,51 @@ def _navigation_classes(AppKit: Any, objc: Any):
             rect = self.currentRect()
             if rect is not None:
                 button = self.controller.navigation[self.selected][0]
-                alpha = (0.16 if contrast else 0.10) + 0.025 * self.hover_values.get(button.tag(), 0)
+                alpha = (0.16 if contrast else 0.10) + 0.025 * self.hover_values.get(
+                    button.tag(), 0
+                )
                 alpha *= min(1, (time.monotonic() - self.fade_time) / 0.08)
-                AppKit.NSColor.controlAccentColor().colorWithAlphaComponent_(alpha).setFill()
+                tint = (
+                    AppKit.NSColor.controlAccentColor()
+                    if self.controller.window.isKeyWindow()
+                    else AppKit.NSColor.secondaryLabelColor()
+                )
+                tint.colorWithAlphaComponent_(alpha).setFill()
                 AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(rect, 10, 10).fill()
 
     return SubForgeNavigationButton, SubForgeNavigationSurface
+
+
+def _window_content(AppKit, objc, mac):
+    class SubForgeWindowContent(AppKit.NSView):
+        def draggingEntered_(self, sender):
+            path = mac.drop_path(sender)
+            if not path:
+                return AppKit.NSDragOperationNone
+            mac.send("subforge:drag", True)
+            return AppKit.NSDragOperationCopy
+
+        def draggingUpdated_(self, sender):
+            return (
+                AppKit.NSDragOperationCopy if mac.drop_path(sender) else AppKit.NSDragOperationNone
+            )
+
+        def draggingExited_(self, sender):
+            mac.send("subforge:drag", False)
+
+        def prepareForDragOperation_(self, sender):
+            return bool(mac.drop_path(sender))
+
+        def performDragOperation_(self, sender):
+            mac.send("subforge:drag", False)
+            path = mac.drop_path(sender)
+            return bool(path and mac.open_path(path))
+
+        def viewDidChangeEffectiveAppearance(self):
+            objc.super(SubForgeWindowContent, self).viewDidChangeEffectiveAppearance()
+            _tone_window_material(AppKit, self)
+
+    return SubForgeWindowContent
 
 
 def install_native_toolbar(window) -> bool:
@@ -326,10 +389,9 @@ def install_native_toolbar(window) -> bool:
     NavigationButton, NavigationSurface = _navigation_classes(AppKit, objc)
     ready = threading.Event()
 
-    class SubForgeWindowContent(AppKit.NSView):
-        def viewDidChangeEffectiveAppearance(self):
-            objc.super(SubForgeWindowContent, self).viewDidChangeEffectiveAppearance()
-            _tone_window_material(AppKit, self)
+    import desktop_macos as mac
+
+    SubForgeWindowContent = _window_content(AppKit, objc, mac)
 
     class SubForgeToolbarController(
         AppKit.NSObject, protocols=[objc.protocolNamed("NSToolbarDelegate")]
@@ -385,6 +447,8 @@ def install_native_toolbar(window) -> bool:
                 self.original_style_mask | AppKit.NSWindowStyleMaskFullSizeContentView
             )
             self.window.setContentView_(self.material)
+            self.content.registerForDraggedTypes_([AppKit.NSPasteboardTypeFileURL])
+            self.webview.unregisterDraggedTypes()
             self.capabilities["sidebar_glass"] = glass
             self.sidebar_host = NavigationSurface.alloc().initWithFrame_(AppKit.NSZeroRect)
             self.sidebar_host.configure(self)
@@ -396,30 +460,32 @@ def install_native_toolbar(window) -> bool:
             self.workspace_panel.setTranslatesAutoresizingMaskIntoConstraints_(False)
             self.sidebar_width = self.sidebar_host.widthAnchor().constraintEqualToConstant_(204)
             layout = self.window.contentLayoutGuide()
-            AppKit.NSLayoutConstraint.activateConstraints_([
-                self.sidebar_host.leadingAnchor().constraintEqualToAnchor_constant_(
-                    self.content.leadingAnchor(), 8
-                ),
-                self.sidebar_host.topAnchor().constraintEqualToAnchor_constant_(
-                    layout.topAnchor(), 8
-                ),
-                self.sidebar_host.bottomAnchor().constraintEqualToAnchor_constant_(
-                    self.content.bottomAnchor(), -12
-                ),
-                self.sidebar_width,
-                self.workspace_panel.leadingAnchor().constraintEqualToAnchor_constant_(
-                    self.sidebar_host.trailingAnchor(), 8
-                ),
-                self.workspace_panel.trailingAnchor().constraintEqualToAnchor_constant_(
-                    self.content.trailingAnchor(), -12
-                ),
-                self.workspace_panel.topAnchor().constraintEqualToAnchor_constant_(
-                    layout.topAnchor(), 8
-                ),
-                self.workspace_panel.bottomAnchor().constraintEqualToAnchor_constant_(
-                    self.content.bottomAnchor(), -12
-                ),
-            ])
+            AppKit.NSLayoutConstraint.activateConstraints_(
+                [
+                    self.sidebar_host.leadingAnchor().constraintEqualToAnchor_constant_(
+                        self.content.leadingAnchor(), 8
+                    ),
+                    self.sidebar_host.topAnchor().constraintEqualToAnchor_constant_(
+                        layout.topAnchor(), 8
+                    ),
+                    self.sidebar_host.bottomAnchor().constraintEqualToAnchor_constant_(
+                        self.content.bottomAnchor(), -12
+                    ),
+                    self.sidebar_width,
+                    self.workspace_panel.leadingAnchor().constraintEqualToAnchor_constant_(
+                        self.sidebar_host.trailingAnchor(), 8
+                    ),
+                    self.workspace_panel.trailingAnchor().constraintEqualToAnchor_constant_(
+                        self.content.trailingAnchor(), -12
+                    ),
+                    self.workspace_panel.topAnchor().constraintEqualToAnchor_constant_(
+                        layout.topAnchor(), 8
+                    ),
+                    self.workspace_panel.bottomAnchor().constraintEqualToAnchor_constant_(
+                        self.content.bottomAnchor(), -12
+                    ),
+                ]
+            )
             stack = AppKit.NSStackView.alloc().initWithFrame_(AppKit.NSZeroRect)
             stack.setOrientation_(AppKit.NSUserInterfaceLayoutOrientationVertical)
             stack.setAlignment_(AppKit.NSLayoutAttributeLeading)
@@ -544,7 +610,7 @@ def install_native_toolbar(window) -> bool:
         def accessibilityChanged_(self, notification):
             self.readAccessibility()
             self.sidebar_host.select(self.sidebar_host.selected)
-            self.sendEvent("subforge:desktop", self.capabilities)
+            mac.update_palette()
 
         @objc.python_method
         def sendEvent(self, event, detail):
@@ -706,6 +772,7 @@ def install_native_toolbar(window) -> bool:
             self.sidebar_content.setAppearance_(self.window.appearance())
             _tone_window_material(AppKit, self.content)
             _sync_toolbar_appearance(self.buttons, self.window.appearance())
+            mac.update_state(data)
             collapsed = data["sidebar_collapsed"]
             width = 64 if collapsed else 204
             changing_width = self.sidebar_width.constant() != width
@@ -721,7 +788,9 @@ def install_native_toolbar(window) -> bool:
             for key, (button, _row, title) in self.navigation.items():
                 selected = key == data["navigation"]
                 button.setContentTintColor_(
-                    AppKit.NSColor.controlAccentColor() if selected else AppKit.NSColor.labelColor()
+                    AppKit.NSColor.controlAccentColor()
+                    if selected and not self.capabilities.get("increase_contrast")
+                    else AppKit.NSColor.labelColor()
                 )
                 button.setTitle_("" if collapsed else title)
                 button.setImagePosition_(AppKit.NSImageOnly if collapsed else AppKit.NSImageLeft)
@@ -764,7 +833,7 @@ def install_native_toolbar(window) -> bool:
                         else AppKit.NSTintProminenceAutomatic
                     )
                     foreground = (
-                        AppKit.NSColor.whiteColor()
+                        mac.accent_foreground(self.capabilities)
                         if data["can_export"]
                         else AppKit.NSColor.labelColor()
                     )
@@ -797,6 +866,10 @@ def install_native_toolbar(window) -> bool:
         try:
             controller.setup()
             _controller = controller
+            try:
+                mac.install(controller)
+            except Exception:
+                log.exception("Document commands unavailable")
         except Exception:
             log.exception("Native toolbar unavailable; retaining the web toolbar")
             if getattr(window, "native", None):

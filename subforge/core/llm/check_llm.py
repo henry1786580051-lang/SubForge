@@ -4,7 +4,12 @@ from typing import Literal, Optional
 
 import openai
 
-from subforge.core.llm.client import call_llm, create_client, normalize_base_url
+from subforge.core.llm.client import (
+    close_client,
+    create_client,
+    normalize_base_url,
+    probe_llm_connection,
+)
 from subforge.core.llm.response import get_response_text
 
 
@@ -23,18 +28,13 @@ def check_llm_connection(
     返回:
         (是否成功, Error output或AI助手的回复)
     """
+    client = None
     try:
         # 创建OpenAI客户端并发送请求到API
         base_url = normalize_base_url(base_url)
         api_key = api_key.strip()
-        response = call_llm(
-            model=model,
-            messages=[
-                {"role": "system", "content": "You are a helpful assistant."},
-                {"role": "user", "content": 'Just respond with "Hello"!'},
-            ],
-            client=create_client(base_url, api_key),
-        )
+        client = create_client(base_url, api_key, timeout=15.0)
+        response = probe_llm_connection(client, model)
         return True, get_response_text(response)
     except openai.APIConnectionError:
         return False, "API Connection Error. Please check your network or VPN."
@@ -48,6 +48,9 @@ def check_llm_connection(
         return False, "OpenAI Error: " + str(e)
     except Exception as e:
         return False, str(e)
+    finally:
+        if client is not None:
+            close_client(client)
 
 
 def get_available_models(base_url: str, api_key: str) -> list[str]:

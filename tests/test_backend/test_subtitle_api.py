@@ -92,6 +92,16 @@ def test_translation_preview_counts_unique_valid_indices():
     assert data.segments[1].translated_text == ""
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_translation_preview_preserves_raw_result_and_original(enabled):
+    data = ASRData([ASRDataSeg("Okay, ready?", 0, 1000)])
+    item = SubtitleProcessData(index=1, original_text="Okay, ready?", translated_text="好，准备好了吗？")
+    assert _apply_translation_preview(data, [item], set(), format_chinese=enabled) == 1
+    assert data.segments[0].translated_text == ("好  准备好了吗" if enabled else "好，准备好了吗？")
+    assert item.translated_text == "好，准备好了吗？"
+    assert data.segments[0].text == "Okay, ready?"
+
+
 def test_explicitly_cleared_prompt_does_not_restore_stale_setting():
     assert _resolve_custom_prompt("", "stale task-specific prompt") == ""
     assert _resolve_custom_prompt(None, "persisted default prompt") == (
@@ -476,7 +486,8 @@ def test_candidate_telemetry_includes_text_free_repair_shadow(tmp_path):
         isinstance(value, int)
         for value in payload["canonical_evidence"]["counts"].values()
     )
-def test_subtitle_pipeline_cleans_chinese_translation_punctuation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_subtitle_pipeline_cleans_chinese_translation_punctuation(tmp_path, monkeypatch, enabled):
     import asyncio
 
     created = {}
@@ -488,7 +499,7 @@ def test_subtitle_pipeline_cleans_chinese_translation_punctuation(tmp_path, monk
     settings = {
         "thread_num": 1,
         "batch_size": 1,
-        "replace_chinese_punctuation": True,
+        "replace_chinese_punctuation": enabled,
     }
     monkeypatch.setattr(
         config_module,
@@ -506,7 +517,7 @@ def test_subtitle_pipeline_cleans_chinese_translation_punctuation(tmp_path, monk
 
     class FakeTranslator:
         def translate_subtitle(self, asr_data):
-            asr_data.segments[0].translated_text = "你好，世界。"
+            asr_data.segments[0].translated_text = "你好，世界。准备好了吗？"
             return asr_data
 
     monkeypatch.setattr(split_module, "SubtitleSplitter", FakeSplitter)
@@ -532,8 +543,9 @@ def test_subtitle_pipeline_cleans_chinese_translation_punctuation(tmp_path, monk
 
     output = subtitle_path.with_stem("input_processed").read_text(encoding="utf-8")
     assert created == {}  # Disabling smart splitting must not call the splitter.
-    assert "你好 世界" in output
-    assert "Hello, world." in output
+    expected = "你好  世界  准备好了吗" if enabled else "你好，世界。准备好了吗？"
+    assert output.splitlines()[-2:] == [expected, "Hello, world."]
+    assert task_manager.get_task(task.id).result["segments"][0]["translated"] == expected
 
 
 @pytest.mark.parametrize("unresolved", [[], [1]])
@@ -579,6 +591,64 @@ def test_pipeline_forwards_cjk_budget_and_reports_faithful_overflow(tmp_path, mo
     assert "ES350H Premium全轮驱动版" in Path(done.result["subtitle_file"]).read_text()
     assert done.result["quality_review"]["structure"] == Translator.structure_review
     assert any("字幕结构仍需复核" in w for w in done.result["warnings"]) == bool(unresolved)
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_opening_preparation_precedes_context_preview_ids_and_source_lock(tmp_path, monkeypatch, unsafe):
+    import asyncio
+
+    import subforge.core.translate.context as context_module
+    from subforge.core.asr.asr_data import ASRWord
+    from subforge.core.split.boundary import _make_cue
+
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/asr/ranger_raptor_presentation.json").read_text())
+    words = [ASRWord(text, start, end, timing_source="estimated" if unsafe else "imported", language_code="en")
+             for text, start, end in fixture["words"][:22]]
+    original = ASRData([_make_cue(words, "")])
+    source = tmp_path / "input.srt"
+    source.write_text("1\n00:00:10,222 --> 00:00:17,412\n" + original.segments[0].text + "\n")
+    monkeypatch.setattr(ASRData, "from_subtitle_file", staticmethod(lambda _path: original))
+    monkeypatch.setattr(config_module, "get_config_value", lambda key, default=None: {
+        "thread_num": 1, "batch_size": 2, "max_word_count_cjk": 16,
+    }.get(key, default))
+    _mock_llm_runtime(monkeypatch, {"llm_api_key": "test-key", "llm_base_url": "https://example.test/v1"})
+    monkeypatch.setattr(llm_module, "create_client", lambda **_kw: SimpleNamespace(close=lambda: None))
+    received = {}
+    expected_count = 1 if unsafe else 2
+
+    def context(data, **_kwargs):
+        received["context_count"] = len(data.segments)
+        return context_module.TranslationContext()
+
+    monkeypatch.setattr(context_module, "build_translation_context", context)
+
+    class Translator:
+        def __init__(self, callback):
+            self.callback = callback
+
+        def translate_subtitle(self, data):
+            assert len(data.segments) == expected_count
+            received["sources"] = [cue.text for cue in data.segments]
+            items = [SubtitleProcessData(i, cue.text, "这几天体验2026款福特 Ranger Raptor")
+                     for i, cue in enumerate(data.segments, 1)]
+            self.callback(items)
+            assert all(cue.translated_text for cue in data.segments)
+            return data
+
+    monkeypatch.setattr(TranslatorFactory, "create_translator", staticmethod(lambda **kw: Translator(kw["update_callback"])))
+    task = task_manager.create_task("subtitle")
+    asyncio.run(_run_subtitle(task.id, SubtitleRequest(
+        subtitle_file=str(source), translator="llm", need_optimize=False,
+        need_translate=True, need_reflect=False,
+    )))
+    done = task_manager.get_task(task.id)
+    assert done.status.value == "completed", done.error
+    assert received["context_count"] == expected_count
+    assert len(original.segments) == 1
+    assert any("vehicle presentation require review" in warning for warning in done.result.get("warnings", [])) is unsafe
+    if not unsafe:
+        assert "Ford" not in received["sources"][0]
+        assert received["sources"][1].endswith("2026 Ford Ranger Raptor,")
 
 
 def test_subtitle_pipeline_finalizes_word_backed_sentence_timing(tmp_path, monkeypatch, passthrough_optimizer):
@@ -864,7 +934,7 @@ def test_failed_translation_saves_punctuation_cleaned_recovery_file(
     recovery = recovery_path.read_text(encoding="utf-8")
     task_result = task_manager.get_task(task.id)
 
-    assert "第一条 已经完成" in recovery
+    assert "第一条  已经完成" in recovery.splitlines()
     assert "第二条" not in recovery
     assert task_result.status.value == "failed"
     expected_result = {"recovery_file": str(recovery_path), "quality_review": {"recovery": FakeTranslator.recovery_review}}
@@ -935,10 +1005,7 @@ def test_lifecycle_preserves_usable_translation_on_cancel_or_output_error(tmp_pa
     assert info.result and info.result.get("recovery_file")
     output = Path(info.result["recovery_file"])
     assert output.is_file()
-    if failure == "all_outputs_failed":
-        assert "第一条，已经完成。" in output.read_text(encoding="utf-8-sig")
-    else:
-        assert "第一条 已经完成" in output.read_text(encoding="utf-8-sig")
+    assert "第一条  已经完成" in output.read_text(encoding="utf-8-sig").splitlines()
     assert "First source." in source.read_text()
     if failure == "readonly":
         assert output.is_relative_to(work)

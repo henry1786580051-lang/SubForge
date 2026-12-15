@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 T = TypeVar("T")
 
 TranslatorName = Literal["llm", "bing", "google", "deeplx"]
-TranscribeEngine = Literal["whisperx", "whisper_cpp", "faster_whisper", "whisper_api"]
+TranscribeEngine = Literal["transcribe2", "whisperx", "whisper_cpp", "faster_whisper", "whisper_api"]
 
 SECRET_SETTING_KEYS = frozenset(
     {

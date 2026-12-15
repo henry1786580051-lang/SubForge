@@ -7,14 +7,18 @@ PyTorch during startup.
 
 from __future__ import annotations
 
+import json
 import stat
+import zipfile
+import zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 _DARWIN_DATALESS_FLAG = 0x40000000
 
 
-def _is_local_file_ready(path: Path) -> bool:
+def _is_local_file_ready(path: Path, minimum: int = 1) -> bool:
     try:
         metadata = path.stat()
     except OSError:
@@ -22,9 +26,39 @@ def _is_local_file_ready(path: Path) -> bool:
     flags = int(getattr(metadata, "st_flags", 0) or 0)
     return (
         stat.S_ISREG(metadata.st_mode)
-        and metadata.st_size > 0
+        and metadata.st_size >= minimum
         and not flags & _DARWIN_DATALESS_FLAG
     )
+
+
+# All managed torchaudio aligners are large torch ZIP checkpoints. Verify
+# archive contents without importing torch or deserializing the pickle.
+_MIN_TORCH_BYTES = 100 * 1024**2
+
+
+@lru_cache(maxsize=32)
+def _verified_archive(path: Path, revision: tuple[int, ...]) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            files = archive.infolist()
+            return (
+                any(f.filename.endswith("/data.pkl") and f.file_size for f in files)
+                and sum(f.file_size for f in files if "/data/" in f.filename) >= _MIN_TORCH_BYTES
+                and archive.testzip() is None
+            )
+    except (OSError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error):
+        return False
+
+
+def is_torch_checkpoint_ready(path: Path) -> bool:
+    if not _is_local_file_ready(path):
+        return False
+    try:
+        info = path.stat()
+        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return info.st_size >= _MIN_TORCH_BYTES and _verified_archive(path, revision)
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -127,6 +161,7 @@ ALIGNMENT_MODELS: tuple[AlignmentModelSpec, ...] = (
 ALIGNMENT_MODEL_BY_ID = {model.id: model for model in ALIGNMENT_MODELS}
 ALIGNMENT_MODEL_BY_LANGUAGE = {model.language: model for model in ALIGNMENT_MODELS}
 ALIGNMENT_MODEL_BY_NAME = {model.model_name: model for model in ALIGNMENT_MODELS}
+DEFAULT_EN_ALIGNMENT = ALIGNMENT_MODEL_BY_LANGUAGE["en"]
 
 LANGUAGE_ALIASES = {"nb": "no", "yue": "zh"}
 
@@ -138,6 +173,31 @@ def normalize_alignment_language(language: str | None) -> str:
 
 def alignment_model_for_language(language: str | None) -> AlignmentModelSpec | None:
     return ALIGNMENT_MODEL_BY_LANGUAGE.get(normalize_alignment_language(language))
+
+
+def normalize_alignment_model(model: str | None) -> str:
+    """Accept catalogue ids and downloaded filenames as well as runtime identifiers."""
+    name = (model or "").strip()
+    if name in ALIGNMENT_MODEL_BY_ID:
+        return ALIGNMENT_MODEL_BY_ID[name].model_name
+    if name:
+        filename = Path(name).name.lower()
+        for spec in ALIGNMENT_MODELS:
+            if spec.filename and filename == spec.filename:
+                return spec.model_name
+    return name
+
+
+def resolve_alignment_model(language: str, override: str = "") -> str | None:
+    """Use the language default when a saved English preset cannot apply."""
+    language = normalize_alignment_language(language)
+    if language in {"", "auto"}:
+        return None
+    name = normalize_alignment_model(override)
+    if name and (language == "en" or name != DEFAULT_EN_ALIGNMENT.model_name):
+        return name
+    spec = alignment_model_for_language(language)
+    return spec.model_name if spec else None
 
 
 def alignment_model_path(spec: AlignmentModelSpec, models_dir: str | Path) -> Path:
@@ -152,7 +212,7 @@ def is_alignment_model_ready(spec: AlignmentModelSpec, models_dir: str | Path) -
     """Check whether a managed alignment model is complete enough to load offline."""
     path = alignment_model_path(spec, models_dir)
     if spec.source == "torchaudio":
-        return _is_local_file_ready(path)
+        return is_torch_checkpoint_ready(path)
 
     snapshots = path / "snapshots"
     if not snapshots.is_dir():
@@ -160,8 +220,13 @@ def is_alignment_model_ready(spec: AlignmentModelSpec, models_dir: str | Path) -
     for snapshot in snapshots.iterdir():
         if not snapshot.is_dir() or not _is_local_file_ready(snapshot / "config.json"):
             continue
+        try:
+            if not isinstance(json.loads((snapshot / "config.json").read_bytes()), dict):
+                continue
+        except (OSError, ValueError):
+            continue
         if any(
-            _is_local_file_ready(snapshot / filename)
+            _is_local_file_ready(snapshot / filename, minimum=_MIN_TORCH_BYTES)
             for filename in ("model.safetensors", "pytorch_model.bin")
         ):
             return True

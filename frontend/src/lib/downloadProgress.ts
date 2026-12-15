@@ -1,12 +1,14 @@
 import type { TaskInfo } from "./api";
 
-const bytes = (value: number) => {
-  if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
-  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`;
-  return `${(value / 1024 ** 3).toFixed(2)} GB`;
+const formatSize = (value: number, decimal: boolean) => {
+  const base = decimal ? 1000 : 1024;
+  if (value < base * base) return `${Math.round(value / base)} KB`;
+  if (value < base ** 3) return `${(value / base ** 2).toFixed(1)} MB`;
+  return `${(value / base ** 3).toFixed(2)} GB`;
 };
 
-export function downloadLabel(task: Pick<TaskInfo, "download" | "message"> | null): string {
+export function downloadLabel(task: Pick<TaskInfo, "download" | "message"> | null, decimal = false): string {
+  const bytes = (value: number) => formatSize(value, decimal);
   const data = task?.download;
   if (!data) return task?.message || "正在连接下载服务…";
   const size = data.total_bytes ? `${bytes(data.downloaded_bytes)} / ${bytes(data.total_bytes)}` : `已下载 ${bytes(data.downloaded_bytes)}`;

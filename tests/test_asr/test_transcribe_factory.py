@@ -192,6 +192,7 @@ def test_enhanced_chunked_transcription_realigns_numbers_on_original_audio(monke
     decoded_paths, aligned_paths = [], []
 
     def decoder(path, *_args, **_kwargs):
+        assert _kwargs["review_audio_path"] == original
         decoded_paths.append(path)
         # Deliberately no realign method: this is the chunked decoding wrapper.
         return SimpleNamespace(run=lambda **_: data)
@@ -691,6 +692,7 @@ def test_create_asr_instance_whisperx_uses_forced_alignment_backend(monkeypatch)
     assert asr.kwargs["asr_kwargs"]["whisper_model"] == "large-v2"
     assert asr.kwargs["asr_kwargs"]["model_dir"] == "/tmp/models"
     assert asr.kwargs["asr_kwargs"]["align_model"] == "WAV2VEC2_ASR_LARGE_LV60K_960H"
+    assert asr.kwargs["asr_kwargs"]["review_audio_path"] == "audio.wav"
     assert asr.kwargs["asr_kwargs"]["batch_size"] == 2
     assert asr.kwargs["asr_kwargs"]["cancel_event"] is config.cancel_event
     assert asr.kwargs["asr_kwargs"]["use_cache"] is False
@@ -717,20 +719,19 @@ def test_create_single_asr_whisperx_does_not_require_whisper_cpp(monkeypatch):
     assert asr.kwargs["use_cache"] is False
 
 
-def test_create_single_asr_whisperx_prefers_explicit_mlx_model_path(monkeypatch):
+def test_create_single_asr_whisperx_prefers_explicit_mlx_model_path(monkeypatch, tmp_path):
+    model = str(tmp_path / "models" / "whisper-large-v3-fp16")
     monkeypatch.setattr(transcribe_module, "WhisperXASR", DummyWhisperXASR)
     config = TranscribeConfig(
         transcribe_model=TranscribeModelEnum.WHISPERX,
         transcribe_language="en",
         faster_whisper_model=FasterWhisperModelEnum.LARGE_V2,
-        whisperx_model="/Users/guwenhan/Desktop/YouTube/model/whisper-large-v3-fp16",
+        whisperx_model=model,
     )
 
     asr = transcribe_module._create_single_asr("audio.wav", config)
 
-    assert (
-        asr.kwargs["whisper_model"] == "/Users/guwenhan/Desktop/YouTube/model/whisper-large-v3-fp16"
-    )
+    assert asr.kwargs["whisper_model"] == model
 
 
 def test_create_single_asr_whisper_cpp(monkeypatch):

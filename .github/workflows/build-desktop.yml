@@ -60,7 +60,7 @@ jobs:
             cuda: false
           - name: macOS Apple Silicon
             os: macos-15
-            uv-extra: "--extra denoise --extra whisperx"
+            uv-extra: "--extra denoise --extra whisperx --group transcribe2"
             artifact-name: desktop-macOS-arm64
             build-flavor: ""
             cuda: false

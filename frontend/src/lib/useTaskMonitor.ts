@@ -2,6 +2,7 @@
 
 import { hasUnsavedSubtitles } from "./subtitleEdits";
 import { taskReviewSummary } from "./taskReview";
+import { applyLocalRepair } from "./subtitleReview";
 
 import { useEffect, useRef, useCallback } from "react";
 import { useAppStore } from "@/store/appStore";
@@ -17,7 +18,7 @@ import {
 import { mergeTaskPreview } from "@/lib/taskPreview";
 
 export type TaskStarter = (
-  type: "transcribe" | "subtitle",
+  type: "transcribe" | "subtitle" | "subtitle-review",
   payload: Record<string, unknown>
 ) => Promise<void>;
 
@@ -40,7 +41,6 @@ export function useTaskMonitor() {
     setCurrentTaskId,
     setTaskState,
     setTaskAttention,
-    setSubtitleFile,
     setSubtitles,
     setPreviewSubtitles,
     setError,
@@ -61,6 +61,8 @@ export function useTaskMonitor() {
   const updateGuardRef = useRef({ taskId: "", terminal: false, generation: 0 });
   const actionGenerationRef = useRef(0);
   const pendingStartRef = useRef<number | null>(null);
+  const transcribedMedia = useRef<string | null>(null);
+  const reviewSnapshotRef = useRef<{ revision: number; segments: import("./api").SubtitleSegment[] } | null>(null);
 
   function handleTaskUpdate(task: TaskInfo) {
     // Guard against stale task updates (e.g., after cancel)
@@ -87,9 +89,11 @@ export function useTaskMonitor() {
     }
     const generation = guard.generation;
     let expectedSubtitles = store.subtitles;
+    const revision = store.subtitleDocumentRevision;
     const isCurrentRead = () => aliveRef.current
       && task.id === useAppStore.getState().currentTaskId
       && generation === updateGuardRef.current.generation
+      && revision === useAppStore.getState().subtitleDocumentRevision
       && expectedSubtitles === useAppStore.getState().subtitles;
 
     const uiStatus = task.status === "cancelled" ? "idle" : task.status;
@@ -100,11 +104,31 @@ export function useTaskMonitor() {
     );
     setTaskAttention(task.attention || null);
 
+    if (task.type === "subtitle-review") {
+      if (!guard.terminal) return;
+      if (pollRef.current) clearInterval(pollRef.current);
+      setIsProcessing(false);
+      const snapshot = reviewSnapshotRef.current;
+      reviewSnapshotRef.current = null;
+      if (task.status === "completed") {
+        const current = useAppStore.getState();
+        const repaired = task.result?.repaired_segments;
+        const updated = snapshot && snapshot.revision === current.subtitleDocumentRevision && Array.isArray(repaired)
+          ? applyLocalRepair(current.subtitles, snapshot.segments, repaired as import("./api").SubtitleSegment[]) : null;
+        if (updated) {
+          const changed = updated.some((sub, index) => sub.translated !== current.subtitles[index]?.translated);
+          if (changed) current.commitSubtitles(updated);
+          setTaskState(100, changed ? "局部修复已通过校验，请核对后保存字幕。" : "局部复核已通过，译文无需修改。", "completed");
+        } else setError("字幕已发生变化，局部修复结果未写入，请重新选择片段。");
+      } else if (task.status === "failed") setError(task.error || "局部修复未完成，原译文已保留");
+      else setCurrentTaskId(null);
+      return;
+    }
+
     // Prefer the WebSocket snapshot. Reading an SRT while a worker is replacing
     // it can return stale or partially written content in packaged builds.
-    const previewRevision = task.preview_revision || 0;
     const previewUpdate = mergeTaskPreview(
-      useAppStore.getState().subtitles,
+      previewRevisionRef.current ? useAppStore.getState().subtitles : [],
       task,
       previewRevisionRef.current
     );
@@ -127,95 +151,56 @@ export function useTaskMonitor() {
         .catch(() => {});
     }
 
-    if (task.status === "completed") {
-      if (pollRef.current) clearInterval(pollRef.current);
-      setIsProcessing(false);
-      setTaskAttention(null);
-
-      const result = task.result;
-      const review = taskReviewSummary(result);
-      if (review) setTaskState(100, review, "completed");
-      if (typeof result?.warning === "string" && result.warning) {
-        setTaskState(100, [result.warning, review].filter(Boolean).join("；"), "completed");
-      }
-      if (task.type === "transcribe" && result?.subtitle_file) {
-        setSubtitleFile(result.subtitle_file as string);
-        if (Array.isArray(result.segments)) {
-          setSubtitles(result.segments as import("@/lib/api").SubtitleSegment[]);
-          return;
-        }
-        subtitlesApi
-          .load(result.subtitle_file as string)
-          .then((subFile) => {
-            if (!isCurrentRead()) return;
-            setSubtitles(subFile.segments);
-          })
-          .catch((err) => {
-            if (!isCurrentRead()) return;
-            setError(err instanceof Error ? err.message : "Failed to load subtitles");
-          });
-      }
-      if (task.type === "subtitle" && result?.subtitle_file) {
-        setSubtitleFile(result.subtitle_file as string);
-        if (Array.isArray(result.segments)) {
-          setSubtitles(result.segments as import("@/lib/api").SubtitleSegment[]);
-          return;
-        }
-        if (Array.isArray(task.preview_segments)) {
-          setSubtitles(task.preview_segments);
-          previewRevisionRef.current = Math.max(previewRevisionRef.current, previewRevision);
-          return;
-        }
-        const completedRevision = Number(result.preview_revision || 0);
-        if (completedRevision > 0 && completedRevision <= previewRevisionRef.current) {
-          setSubtitles(useAppStore.getState().subtitles);
-          return;
-        }
-        subtitlesApi
-          .load(result.subtitle_file as string)
-          .then((subFile) => {
-            if (!isCurrentRead()) return;
-            setSubtitles(subFile.segments);
-          })
-          .catch((err) => {
-            if (!isCurrentRead()) return;
-            setError(err instanceof Error ? err.message : "Failed to load translated subtitles");
-          });
-      }
-    }
-
-    if (task.status === "failed") {
-      if (pollRef.current) clearInterval(pollRef.current);
-      setIsProcessing(false);
-      setTaskAttention(null);
-      setError([task.error || "Task failed", taskReviewSummary(task.result)].filter(Boolean).join("；"));
-      const recoveryFile = task.result?.recovery_file;
-      if (typeof recoveryFile === "string" && recoveryFile) {
-        setSubtitleFile(recoveryFile);
-        // Recovery snapshots have already been persisted by the worker. They
-        // must establish the editor's saved baseline, just like completion.
-        if (Array.isArray(task.result?.segments)) {
-          setSubtitles(task.result.segments as import("@/lib/api").SubtitleSegment[]);
-        } else if (Array.isArray(task.preview_segments)) {
-          setSubtitles(task.preview_segments);
-        } else {
-          subtitlesApi
-            .load(recoveryFile)
-            .then((subFile) => {
-              if (!isCurrentRead()) return;
-              setSubtitles(subFile.segments);
-            })
-            .catch(() => {});
-        }
-      }
-    }
-
+    if (!guard.terminal) return;
+    if (pollRef.current) clearInterval(pollRef.current);
+    setTaskAttention(null);
+    const result = task.result;
+    const review = taskReviewSummary(result);
+    const failed = task.status === "failed";
     if (task.status === "cancelled") {
-      if (pollRef.current) clearInterval(pollRef.current);
       setIsProcessing(false);
-      setTaskAttention(null);
       setCurrentTaskId(null);
+      return;
     }
+    const path = failed ? result?.recovery_file : result?.subtitle_file;
+    if (failed) {
+      setError([task.error || "Task failed", review].filter(Boolean).join("；"));
+    } else {
+      const message = [
+        task.type === "subtitle" && path && "字幕已保存到 " + path,
+        result?.warning, review,
+      ].filter(Boolean).join("；");
+      if (message) setTaskState(100, message, "completed");
+    }
+    if (typeof path !== "string" || !path) {
+      setIsProcessing(false);
+      return;
+    }
+    const document = task.type === "transcribe"
+      ? { subtitleFile: path, reviewMedia: transcribedMedia.current }
+      : { subtitleFile: path };
+    const committedRevision = Number(result?.preview_revision || 0);
+    const snapshot = Array.isArray(result?.segments) ? result.segments
+      : Array.isArray(task.preview_segments) && (failed || task.type === "subtitle") ? task.preview_segments
+      : !failed && task.type === "subtitle" && committedRevision > 0 && committedRevision === previewRevisionRef.current
+        ? expectedSubtitles : null;
+    if (snapshot) {
+      setSubtitles(snapshot as import("./api").SubtitleSegment[], result, document);
+      setIsProcessing(false);
+      return;
+    }
+
+    // Keep the prior document and undo history until the read succeeds.
+    setIsProcessing(false);
+    expectedSubtitles = useAppStore.getState().subtitles;
+    subtitlesApi.load(path).then((file) => {
+      if (!isCurrentRead()) return;
+      const current = useAppStore.getState();
+      if (current.documentLoading || current.subtitleSaving || current.draftChanged) return;
+      setSubtitles(file.segments, result, document);
+    }).catch((err) => {
+      if (isCurrentRead()) setError("未能读取字幕 " + path + "，已保留原文档。" + (err instanceof Error ? err.message : ""));
+    });
   }
 
   // Keep ref in sync with latest handleTaskUpdate
@@ -306,13 +291,13 @@ export function useTaskMonitor() {
 
   const startTask = useCallback(
     async (
-      type: "transcribe" | "subtitle",
+      type: "transcribe" | "subtitle" | "subtitle-review",
       payload: Record<string, unknown>
     ) => {
       const store = useAppStore.getState();
       if (pendingStartRef.current !== null
         || (store.currentTaskId && store.taskStatus === "running")) return;
-      if (hasUnsavedSubtitles(store)) {
+      if (type !== "subtitle-review" && (store.recoveredDocument || store.draftChanged || hasUnsavedSubtitles(store))) {
         setIsProcessing(false);
         setError("请先保存字幕修改，再开始处理，以确保使用当前编辑内容。");
         return;
@@ -342,10 +327,18 @@ export function useTaskMonitor() {
         if (!isCurrentStart()) return;
         let result: { task_id: string };
         if (type === "transcribe") {
+          transcribedMedia.current = String(payload.file_path || "") || null;
           const confirmed = useAppStore.getState().config;
           result = await transcribeApi.start({
             ...(payload as { file_path: string }),
             model: confirmed.transcribeModel, language: confirmed.sourceLanguage,
+          });
+        } else if (type === "subtitle-review") {
+          const current = useAppStore.getState();
+          reviewSnapshotRef.current = { revision: current.subtitleDocumentRevision, segments: payload.segments as import("./api").SubtitleSegment[] };
+          result = await subtitlesApi.repair({ ...payload,
+            llm_provider: current.config.llmProvider, llm_model: current.config.llmModel,
+            target_language: current.config.targetLanguage, custom_prompt: current.config.customPrompt,
           });
         } else {
           result = await subtitleApi.start(

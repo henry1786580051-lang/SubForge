@@ -74,6 +74,15 @@ export async function openNativeFile(
   return { available: true, path: result.ok ? result.path || null : null };
 }
 
+export async function revealSubtitle(path: string): Promise<void> {
+  const bridge = (window as unknown as {
+    pywebview?: { api?: { reveal_subtitle?: (path: string) => Promise<NativeOpenResult> } };
+  }).pywebview?.api;
+  if (!bridge?.reveal_subtitle) throw new Error(`文件位置：${path}`);
+  const result = await bridge.reveal_subtitle(path);
+  if (!result.ok) throw new Error(result.error || `无法显示文件位置：${path}`);
+}
+
 export async function openNativeLogsFolder(): Promise<{ available: boolean; path?: string }> {
   if (typeof window === "undefined" || !("pywebview" in window)) {
     return { available: false };
@@ -97,6 +106,7 @@ export async function openNativeLogsFolder(): Promise<{ available: boolean; path
 
 // Subtitles
 export const subtitlesApi = {
+  repair: (data: Record<string, unknown>) => request<{ task_id: string; status: string }>("/api/subtitles/repair", { method: "POST", body: JSON.stringify(data) }),
   load: (path: string) =>
     request<SubtitleFile>(`/api/subtitles/load?path=${encodeURIComponent(path)}`),
   exportUrl: (path: string, format: string, mode: string = "bilingual") =>
@@ -304,6 +314,9 @@ export interface SubtitleFile {
 }
 
 export interface AsrModelInfo {
+  reviewer_ready?: boolean;
+  languages?: string[];
+  download_task_id?: string | null;
   id: string;
   name: string;
   category: "whisper_cpp" | "whisperx" | string;

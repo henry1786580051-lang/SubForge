@@ -15,6 +15,7 @@ from ..llm import call_llm, get_response_text, parse_json_object
 from ..llm.client import LLMRequestCancelled
 from ..prompts import get_prompt
 from ..split.alignment import SubtitleAligner
+from ..split.syntax_units import protected_phrase
 from ..utils.logger import setup_logger
 from ..utils.text_utils import count_words
 
@@ -61,6 +62,19 @@ def _cross_key_ownership_violations(
     """Detect a neighboring subtitle copied across a key boundary."""
     ordered_keys = sorted(original_chunk, key=lambda value: int(value))
     violations: List[Tuple[str, str]] = []
+    # A model-added full stop can conceal a dependency from all later
+    # source-only checks. Keep the original pair for word-aligned repair.
+    for left, right in zip(ordered_keys, ordered_keys[1:]):
+        if (
+            int(right) == int(left) + 1
+            and re.search(r"[.!?]$", optimized_chunk[left].rstrip())
+            and protected_phrase(original_chunk[left].rstrip(), original_chunk[right].lstrip())
+        ):
+            violations.extend(
+                (key, f"Key '{key}' added a sentence break inside a protected phrase")
+                for key in (left, right)
+                if optimized_chunk[key] != original_chunk[key]
+            )
     for position, key in enumerate(ordered_keys):
         original = _ownership_tokens(original_chunk[key])
         optimized = _ownership_tokens(optimized_chunk[key])

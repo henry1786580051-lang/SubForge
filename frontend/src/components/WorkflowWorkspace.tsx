@@ -1,13 +1,18 @@
 "use client";
 
+import { Transcribe2Languages, Transcribe2Model, WhisperDownload } from "@/components/Transcribe2Model";
+
 import { downloadLabel } from "@/lib/downloadProgress";
 import type { TaskInfo } from "@/lib/api";
 import { Panel, ToggleLine, TaskActionCard } from "@/components/WorkspaceControls";
+import { openSettings } from "@/lib/desktopChrome";
+import { sessionBridge } from "@/lib/documentSession";
 import { importSubtitleDocument } from "@/lib/documentOperations";
 import { modelPresentation } from "@/lib/modelPresentation";
 import { InspectorDisclosure } from "@/components/InspectorDisclosure";
 import { useUiStore } from "@/store/uiStore";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MediaStack, MediaPreview } from "./MediaPreview";
 import { Icon } from "@/components/Icon";
 import { useAppStore, type WorkflowStep } from "@/store/appStore";
 import {
@@ -18,13 +23,16 @@ import {
   tasksApi,
   transcribeApi,
   type AsrModelInfo,
-  type FileInfo,
   type SubtitleSegment,
 } from "@/lib/api";
 import { formatDuration, formatSize } from "@/lib/format";
 import type { TaskStarter } from "@/lib/useTaskMonitor";
 import { SubtitleChecks } from "@/components/SubtitleChecks";
 import { SubtitlePanel } from "@/components/SubtitlePanel";
+import { useCueAudio } from "@/lib/useCueAudio";
+import { buildReviewIssues, priorityOf, PRIORITIES } from "@/lib/subtitleReview";
+import { SubtitleReviewPanel } from "@/components/SubtitleReviewPanel";
+import { useResizeHandle } from "@/lib/useResizeHandle";
 import {
   ASR_ENGINES,
   SOURCE_LANGUAGES,
@@ -91,7 +99,6 @@ function ImportWorkspace() {
         setVideoFile(uploaded.file_path);
         const info = await filesApi.info(uploaded.file_path);
         setFileInfo(info);
-        useAppStore.getState().addToast("素材已导入", "success");
       } catch (err) {
         useAppStore
           .getState()
@@ -111,7 +118,6 @@ function ImportWorkspace() {
           const uploaded = await filesApi.upload(file);
           return subtitlesApi.load(uploaded.file_path);
         });
-        useAppStore.getState().addToast("字幕已导入", "success");
       } catch (err) {
         useAppStore
           .getState()
@@ -134,14 +140,13 @@ function ImportWorkspace() {
       if (/\.(srt|vtt|ass)$/i.test(selected.path)) {
         setUploading("subtitle");
         await importSubtitleDocument(() => subtitlesApi.load(selected.path!));
-        useAppStore.getState().addToast("字幕已导入", "success");
         return;
       }
       setUploading("media");
-      setVideoFile(selected.path);
       const info = await filesApi.info(selected.path);
+      setVideoFile(selected.path);
+      void sessionBridge()?.opened_document?.(selected.path).catch(()=>{});
       setFileInfo(info);
-      useAppStore.getState().addToast("素材已导入", "success");
     } catch (err) {
       useAppStore
         .getState()
@@ -161,7 +166,6 @@ function ImportWorkspace() {
       if (!selected.path) return;
       setUploading("subtitle");
       await importSubtitleDocument(() => subtitlesApi.load(selected.path!));
-      useAppStore.getState().addToast("字幕已导入", "success");
     } catch (err) {
       useAppStore
         .getState()
@@ -203,12 +207,12 @@ function ImportWorkspace() {
           onDragLeave={() => setDragType(null)} onDrop={handleDrop} aria-busy={!!uploading}>
           <input ref={mediaInputRef} type="file" accept="video/*,audio/*" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void loadMedia(file); event.target.value = ""; }} />
           <input ref={subtitleInputRef} type="file" accept=".srt,.vtt,.ass" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void loadSubtitle(file); event.target.value = ""; }} />
-          <span className="import-symbol"><Icon icon="solar:subtitles-linear" width={40} /></span>
-          <h2>{uploading ? "正在读取文件…" : videoFile || subtitleFile ? "素材已准备好" : "从一份素材开始"}</h2>
-          <p className="import-description">拖入视频、音频或字幕，开始转录、翻译与精校。</p>
+          <MediaStack/>
+          <h1 aria-live="polite">{uploading ? "正在读取文件…" : videoFile || subtitleFile ? "素材已准备好" : "导入素材"}</h1>
+          <p className="import-description">将视频、音频或字幕拖到这里</p>
           <div className="flex flex-wrap justify-center gap-3 mt-7">
             <button className="primary-button" disabled={!!uploading} onClick={() => void chooseMedia()}><Icon icon="solar:folder-open-linear" width={18} />选择视频或音频 <kbd>⌘O</kbd></button>
-            <button className="toolbar-button" disabled={!!uploading} onClick={() => void chooseSubtitle()}>导入已有字幕</button>
+            <button className="toolbar-button" disabled={!!uploading} onClick={() => void chooseSubtitle()}><Icon icon="solar:document-text-linear" width={18}/>导入已有字幕</button>
           </div>
           <p className="mt-5 text-[12px] text-text-muted">MP4、MOV、MP3、WAV · SRT、VTT、ASS</p>
         </section>
@@ -216,7 +220,6 @@ function ImportWorkspace() {
           {videoFile && <div className="import-file-row"><Icon icon="solar:video-library-bold-duotone" width={24} className="text-accent shrink-0" /><div className="min-w-0 flex-1"><strong>{fileInfo?.filename || videoFile.split("/").pop()}</strong><p>{fileInfo ? `${formatDuration(fileInfo.duration)} · ${formatSize(fileInfo.size)} · ${fileInfo.audio_tracks.length} 条音轨` : "正在读取媒体信息"}</p></div><button className="toolbar-button" disabled={!fileInfo} onClick={() => useAppStore.getState().setStep("transcribe")}>前往转录<Icon icon="solar:arrow-right-linear" width={16} /></button></div>}
           {subtitleFile && <div className="import-file-row"><Icon icon="solar:document-text-linear" width={24} className="text-accent shrink-0" /><div className="min-w-0 flex-1"><strong>{subtitleFile.split("/").pop()}</strong><p>{subtitles.length} 条字幕 · 可直接编辑与翻译</p></div><button className="toolbar-button" onClick={() => useAppStore.getState().setStep("subtitle")}>打开字幕<Icon icon="solar:arrow-right-linear" width={16} /></button></div>}
         </div>}
-        <p className="import-footnote">从素材到成片，一处完成。导入 → 转录 → 字幕</p>
       </div>
     </WorkspaceFrame>
   );
@@ -249,20 +252,15 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
   const downloadActive = useRef(false);
   const [downloadTask, setDownloadTask] = useState<TaskInfo | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number | undefined>>({});
-  const [huggingfaceToken, setHuggingfaceToken] = useState("");
-  const [huggingfaceTokenConfigured, setHuggingfaceTokenConfigured] = useState(false);
   const [resolvingAlignment, setResolvingAlignment] = useState(false);
 
   useEffect(() => {
     void transcribeApi.hardware().then(setHardware).catch(() => {});
-    void transcribeApi.listModels().then(setModels).catch(() => {});
-    void configApi
-      .get()
-      .then((data) => {
-        setHuggingfaceToken("");
-        setHuggingfaceTokenConfigured(Boolean(data.huggingface_token_configured));
-      })
-      .catch(() => {});
+    void transcribeApi.listModels().then(setModels).catch(() => setError("无法读取本地模型列表，请重新打开转录面板。"));
+  }, [setError]);
+
+  const refreshModels = useCallback(async () => {
+    setModels(await transcribeApi.listModels());
   }, []);
 
   const saveConfig = useCallback(
@@ -283,13 +281,14 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
       try {
         await configApi.update(key, value);
         if (mapped) setConfig({ [mapped]: value });
+        if (key === "transcribe_model" || key === "whisper_model_size") await refreshModels();
         return true;
       } catch (err) {
         setError(err instanceof Error ? err.message : "配置保存失败");
         return false;
       }
     },
-    [setConfig, setError]
+    [setConfig, setError, refreshModels]
   );
 
   const startTranscribe = useCallback(async () => {
@@ -309,9 +308,19 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
     });
   }, [config.sourceLanguage, config.transcribeModel, configLoaded, setError, setStep, startTask, videoFile]);
 
+  useEffect(()=>{
+    const refresh = (e:Event) => { if (!(e as CustomEvent).detail) void refreshModels(); };
+    window.addEventListener("subforge:preferences",refresh);
+    return () => window.removeEventListener("subforge:preferences",refresh);
+  },[refreshModels]);
+  const openModels = (tab:"models"|"asr") => openSettings(tab);
+  const isTranscribe2 = config.transcribeModel === "transcribe2";
+  const transcribe2 = models.find((model) => model.category === "transcribe2");
+  const transcribe2Blocked = isTranscribe2 && (!transcribe2?.downloaded ||
+    (config.sourceLanguage !== "auto" && !transcribe2.languages?.includes(config.sourceLanguage)));
   const currentModels = useMemo(() => {
-    if (config.transcribeModel === "whisper_cpp") {
-      return models.filter((model) => model.category === "whisper_cpp");
+    if (config.transcribeModel === "whisper_cpp" || config.transcribeModel === "faster_whisper") {
+      return models.filter((model) => model.category === config.transcribeModel);
     }
     if (config.transcribeModel === "whisperx") {
       return models.filter(
@@ -339,14 +348,37 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
     config.speakerDiarization === "off" ||
     diarizationModels.some((model) => model.downloaded);
   const selectedModel = currentModels.find(
-    (model) => (model.value || model.id) === config.whisperModelSize
+    (model) => (model.value || model.id) === config.whisperModelSize || model.path === config.whisperModelSize
   ) ?? currentModels.find((model) => model.selected);
-  const alignmentLanguage = config.sourceLanguage === "nb" ? "no" : config.sourceLanguage;
-  const selectedAlignModel = alignmentModels.find((model) =>
-    config.whisperxAlignmentStrategy === "manual"
-      ? model.align_model === config.whisperxAlignModel || model.id === config.whisperxAlignModel
-      : alignmentLanguage !== "auto" && model.language === alignmentLanguage
+  const localWhisper = config.transcribeModel === "whisperx" &&
+    (selectedModel?.type === "mlx" || (hardware?.platform === "Darwin" && hardware.arch === "arm64"));
+  const whisperBlocked = config.transcribeModel === "whisperx" && (
+    !selectedModel || (localWhisper && !selectedModel.downloaded)
   );
+  const checking = !models.length;
+  const multi = config.speakerDiarization !== "off";
+  const verificationReady = speakerModels.some((m) => m.type === "speaker_verification" && m.downloaded);
+  const speakerCaption = { off: "单人", two: "双人", auto: "自动区分", fixed: config.speakerCount + " 人" }[config.speakerDiarization];
+  const selectedEngine = ASR_ENGINES.find((item) => item.id === config.transcribeModel)?.name;
+  const availableWhisper = models.find((m) => m.category === "whisperx" && m.type === "mlx" && m.downloaded &&
+    (m.value === config.whisperModelSize || m.path === config.whisperModelSize)) ??
+    models.find((m) => m.category === "whisperx" && m.type === "mlx" && m.downloaded);
+  const sourceCode = config.sourceLanguage.toLowerCase().split(/[-_]/)[0];
+  const alignmentLanguage = sourceCode === "nb" ? "no" : sourceCode === "yue" ? "zh" : sourceCode;
+  const alignValue = config.whisperxAlignModel.trim();
+  const manualModel = alignmentModels.find((model) =>
+    model.align_model === alignValue || model.id === alignValue ||
+    (model.path && model.path.split("/").pop() === alignValue.split("/").pop() && model.source === "torchaudio")
+  );
+  const manualAlignment = config.whisperxAlignmentStrategy === "manual" && !!alignValue &&
+    alignmentLanguage !== "auto" && !(manualModel?.language === "en" && alignmentLanguage !== "en");
+  const selectedAlignModel = manualAlignment ? manualModel :
+    alignmentModels.find((model) => model.language === alignmentLanguage);
+  const whisperTiming = selectedAlignModel?.downloaded
+    ? (selectedAlignModel.language_name || "指定模型") + "对齐"
+    : alignmentLanguage === "auto" ? "自动匹配"
+    : manualAlignment && !selectedAlignModel ? "自定义对齐"
+    : localWhisper ? "Whisper 原生" : "按需对齐";
   const quality = useMemo(() => analyzeSubtitleQuality(subtitles), [subtitles]);
 
   const downloadModel = useCallback(async (modelId: string): Promise<boolean> => {
@@ -356,15 +388,9 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
     setDownloadTask(null);
     setDownloadProgress((prev) => ({ ...prev, [modelId]: undefined }));
     try {
-      const requestedModel = models.find((model) => model.id === modelId);
-      if (requestedModel?.type === "diarization" && huggingfaceToken.trim()) {
-        await configApi.update("huggingface_token", huggingfaceToken.trim());
-        setHuggingfaceTokenConfigured(true);
-        setHuggingfaceToken("");
-      }
       const result = await transcribeApi.downloadModel(modelId);
       if (result.status === "already_exists") {
-        setModels((prev) => prev.map((m) => (m.id === modelId ? { ...m, downloaded: true } : m)));
+        await refreshModels();
         return true;
       }
       const downloadTaskId = result.task_id;
@@ -375,7 +401,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
           setDownloadTask(task);
           setDownloadProgress((prev) => ({ ...prev, [modelId]: task.download?.progress ?? undefined }));
           if (task.status === "completed") {
-            setModels((prev) => prev.map((m) => (m.id === modelId ? { ...m, downloaded: true } : m)));
+            await refreshModels();
             return true;
           }
           if (task.status === "failed" || task.status === "cancelled") {
@@ -391,7 +417,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
       downloadActive.current = false;
       setDownloadingModel(null);
     }
-  }, [huggingfaceToken, models, setError]);
+  }, [setError, refreshModels]);
 
   const resolveAlignmentDecision = useCallback(async (action: "continue" | "ignore") => {
     if (!currentTaskId || resolvingAlignment) return;
@@ -400,7 +426,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
       await transcribeApi.resolveAlignmentDecision(currentTaskId, action);
       addToast(
         action === "continue"
-          ? "已保留该语种转录，并使用句段级时间轴继续"
+          ? "已保留该语种转录，并使用原生时间轴继续"
           : "已忽略缺少对齐模型的语种",
         "info"
       );
@@ -448,7 +474,17 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
   return (
     <WorkspaceFrame meta={STEP_META.transcribe}>
       <div className="workspace-layout">
-        <section className="grid min-h-0 grid-rows-[minmax(0,1fr)_auto] gap-3">
+        <section className="transcript-area">
+          {!subtitles.length && !isProcessing ? (
+            <div className="media-overview">
+              <div className="media-symbol"><Icon icon={fileInfo?.video ? "solar:video-library-bold-duotone" : "solar:soundwave-linear"} width={35} /></div>
+              <h2>{fileInfo?.filename || (videoFile ? "正在读取素材…" : "选择转录素材")}</h2>
+              {fileInfo && <p>{[formatDuration(fileInfo.duration), formatSize(fileInfo.size), fileInfo.video && `${fileInfo.video.width} × ${fileInfo.video.height}`, fileInfo.audio_tracks[0]?.codec?.toUpperCase(), fileInfo.audio_tracks[0]?.channels === 2 ? "立体声" : fileInfo.audio_tracks[0]?.channels === 1 ? "单声道" : null].filter(Boolean).join("　·　")}</p>}
+              {fileInfo?.audio_tracks.length && videoFile ? <MediaPreview key={videoFile} path={videoFile} seconds={fileInfo.duration} /> : null}
+              <button className="inline-setting" onClick={() => setStep("import")}>{videoFile ? "更换素材" : "前往导入"}</button>
+            </div>
+          ) : <>
+
           <Panel
             title={subtitles.length ? `转录结果 · ${subtitles.length} 条` : "实时转录结果"}
             icon="solar:playlist-bold-duotone"
@@ -456,23 +492,18 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
           >
             <LiveSubtitleList subtitles={subtitles} isLive={taskStatus === "running"} />
           </Panel>
-          <Panel title="时间轴质量" icon="solar:shield-warning-bold-duotone">
+          {!!subtitles.length && <Panel title="时间轴质量" icon="solar:shield-warning-bold-duotone">
             <SubtitleChecks quality={quality} processing={isProcessing} />
-          </Panel>
+          </Panel>}
+          </>}
         </section>
 
-        <Inspector title="转录配置" footer={
+        <Inspector title="转录设置" description="" footer={
           <TaskActionCard
             title="转录任务"
-            description={
-              !configLoaded
-                ? "正在加载识别配置"
-                : videoFile
-                  ? videoFile.split(/[\\/]/).pop() || videoFile
-                  : "请先导入视频或音频文件"
-            }
+            description={!configLoaded ? "正在读取设置…" : videoFile ? [selectedEngine, SOURCE_LANGUAGES.find(([id]) => id === config.sourceLanguage)?.[1], speakerCaption].filter(Boolean).join("  ·  ") : "请先导入素材"}
             primaryLabel={taskStatus === "running" ? "转录中" : "开始转录"}
-            disabled={!videoFile || !configLoaded || !config.transcribeModel || isProcessing || !diarizationReady}
+            disabled={!videoFile || !configLoaded || !config.transcribeModel || transcribe2Blocked || whisperBlocked || isProcessing || !diarizationReady}
             progress={taskProgress}
             message={taskMessage}
             running={isProcessing}
@@ -485,66 +516,122 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
       {downloadingModel && <div className="download-status" role="status">
         <strong>模型下载</strong><span>{downloadLabel(downloadTask)}</span>
       </div>}
-          <Panel title="识别设置" icon="solar:microphone-linear">
-            <label className="inspector-field">源语言
-              <select value={config.sourceLanguage} className="input-field" onChange={(event) => void saveConfig("source_language", event.target.value)}>
-                {SOURCE_LANGUAGES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          <div className="recording-form">
+            <label className="inspector-field">识别引擎
+              <select className="input-field" disabled={isProcessing} value={config.transcribeModel} onChange={(e) => void saveConfig("transcribe_model", e.target.value)}>
+                {ASR_ENGINES.filter((e) => e.id !== "transcribe2" || transcribe2 || isTranscribe2).map((e) =>
+                  <option value={e.id} key={e.id} disabled={e.id === "whisperx" && !config.whisperxSupported}>{e.name}</option>)}
               </select>
             </label>
-            <div className="inspector-model" title={config.whisperModelSize}>
-              <span>{ASR_ENGINES.find((engine) => engine.id === config.transcribeModel)?.name || config.transcribeModel}</span>
+            <label className="inspector-field">源语言
+              <select disabled={isProcessing} value={config.sourceLanguage} className="input-field" onChange={(event) => void saveConfig("source_language", event.target.value)}>
+                {isTranscribe2 ? <Transcribe2Languages model={transcribe2} value={config.sourceLanguage} /> :
+                  SOURCE_LANGUAGES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="voice-mode">
+            <h3>说话人</h3>
+              <div className="inspector-segments" role="group" aria-label="多人语音识别模式">
+                <span aria-hidden="true" className="inspector-segment-selection" style={{ transform: `translateX(${["off", "two", "auto", "fixed"].indexOf(config.speakerDiarization) * 100}%)` }} />
+                {([["off", "单人"], ["two", "双人"], ["auto", "自动"], ["fixed", "指定"]] as const).map(([value, label]) => (
+                  <button
+                    key={value} disabled={isProcessing}
+                    onClick={() => void saveConfig("speaker_diarization", value)}
+                    aria-pressed={config.speakerDiarization === value}
+                    className="inspector-segment"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-            </div>
-          </Panel>
-          <InspectorDisclosure title={<>识别引擎</>}>
-          <Panel title="识别引擎" icon="solar:tuning-square-2-bold-duotone">
-            <div className="inspector-engines" role="group" aria-label="识别引擎">
-              {ASR_ENGINES.map((engine) => {
-                const unsupported = engine.id === "whisperx" && !config.whisperxSupported;
-                return (
-                <button
-                  key={engine.id}
-                  disabled={unsupported}
-                  onClick={() => void saveConfig("transcribe_model", engine.id)}
-                  className="inspector-engine"
-                  aria-pressed={config.transcribeModel === engine.id}
-                >
-                  <span className="inspector-engine-icon"><Icon icon={engine.icon} width={18} /></span>
-                  <span className="inspector-engine-copy">
-                    <strong>{engine.name}</strong>
-                    <small>{unsupported ? "当前平台不支持" : engine.desc}</small>
+              {config.speakerDiarization === "auto" && (
+                <p className="rounded-md bg-background px-3 py-2 text-[10px] leading-4 text-text-muted">
+                  自动识别 1–10 位说话人
+                </p>
+              )}
+
+              {config.speakerDiarization === "two" && (
+                <p className="rounded-md bg-background px-3 py-2 text-[10px] leading-4 text-text-muted">
+                  以两位主讲人为主，保留短暂的第三方声音。
+                </p>
+              )}
+
+              {config.speakerDiarization === "fixed" && (
+                <label className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
+                  <span>
+                    <span className="block text-[11px] font-semibold text-text-primary">说话人数</span>
+                    <span className="mt-0.5 block text-[9px] text-text-muted">严格按指定人数聚类，适合人数确定且无插播的素材</span>
                   </span>
-                  <svg className="inspector-engine-check" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="m3 8 3 3 7-7" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                </button>
-              )})}
-            </div>
-          </Panel>
-          </InspectorDisclosure>
+                  <input
+                    type="number"
+                    min={2}
+                    max={10}
+                    step={1}
+                    value={config.speakerCount}
+                    onChange={(event) => {
+                      const count = Math.max(2, Math.min(10, Number(event.target.value) || 2));
+                      void saveConfig("speaker_count", count);
+                    }}
+                    className="input-field h-9 w-20 text-center"
+                    aria-label="说话人数"
+                  />
+                </label>
+              )}
 
-          <Panel title="识别模型" icon="solar:layers-bold-duotone">
-            {config.transcribeModel === "whisper_api" ? (
-              <EmptyState icon="solar:cloud-bold-duotone" title="云端模型在设置页配置" />
-            ) : (
-              <div className="space-y-4">
-                <div>
-                  <ModelSummary model={selectedModel} fallback={config.whisperModelSize} />
-                  <InspectorDisclosure title={<>更换模型<span className="inspector-summary-value">{currentModels.length} 个选项</span></>}>
-                    <div className="model-options">
-                    {currentModels.map((model) => (
-                      <ModelChip key={model.id} model={model} active={model.id === selectedModel?.id}
-                        downloading={downloadingModel === model.id} progress={downloadProgress[model.id]}
-                        onSelect={() => void saveConfig("whisper_model_size", model.value || model.id)}
-                        onDownload={() => void downloadModel(model.id)} />
-                    ))}
-                    {!currentModels.length && <p className="model-option-meta">当前引擎暂无可切换模型。</p>}
-                    </div>
-                  </InspectorDisclosure>
-                </div>
-
-                <InspectorDisclosure title={<>高级识别选项</>}>
+          </div>
+          <div className="readiness" aria-label="本次转录能力">
+            <div><h3>本次转录</h3><button className="inline-setting" onClick={() => openModels("models")}>管理模型<Icon icon="solar:alt-arrow-right-linear" width={13}/></button></div>
+            {config.transcribeModel === "whisper_api"
+              ? <button className="inline-setting" onClick={() => openModels("asr")}>配置云端识别服务</button>
+              : <ReadinessLine label="识别模型" ready={!checking && !transcribe2Blocked && !whisperBlocked && !!(isTranscribe2 || selectedModel?.downloaded)}
+                  value={checking ? "检查中" : transcribe2Blocked && transcribe2?.downloaded ? "语言不支持" : whisperBlocked && availableWhisper ? "所选模型未安装" : transcribe2Blocked || whisperBlocked ? "需要模型" : isTranscribe2 ? "已就绪" : selectedModel?.downloaded ? modelPresentation(selectedModel).title : "按需加载"} />}
+            {config.transcribeModel === "whisperx" && !whisperBlocked && !checking &&
+              <ReadinessLine label="逐词时间" value={whisperTiming} ready />}
+            {isTranscribe2 && !transcribe2Blocked && !checking &&
+              <ReadinessLine label="逐词时间" value="Transcribe 2 原生" ready />}
+            {multi && <>
+              <ReadinessLine label="说话人区分" value={checking ? "检查中" : diarizationReady ? "已就绪" : "需要模型"} ready={diarizationReady} />
+              <ReadinessLine label="声纹复核" value={checking ? "检查中" : !diarizationReady ? "等待主模型" : verificationReady ? "ECAPA 已就绪" : "基础复核"} ready={diarizationReady} />
+            </>}
+            {isTranscribe2 && !transcribe2Blocked && ["en","auto"].includes(config.sourceLanguage) &&
+              <ReadinessLine label={config.sourceLanguage === "auto" ? "英语漏词复核" : "漏词复核"} value={transcribe2?.reviewer_ready ? "Whisper large-v3" : "Transcribe 2"} ready />}
+            {!diarizationReady && !checking && <button className="inline-setting" onClick={() => openModels("models")}>安装说话人模型</button>}
+          </div>
+          {isTranscribe2 && !transcribe2Blocked ? (
+            <InspectorDisclosure title="高级设置">
+              <button className="inline-setting" onClick={() => openModels("asr")}>语音识别设置</button>
+              <p className="form-note">使用原始音轨和原生逐词时间。说话人区分由独立模型提供。</p>
+            </InspectorDisclosure>
+          ) : isTranscribe2 ? (
+              <div className="space-y-2">
+                <Transcribe2Model model={transcribe2} language={config.sourceLanguage} onRefresh={refreshModels} />
+                {transcribe2Blocked && availableWhisper &&
+                  <button className="text-[12px] text-accent" onClick={async () => {
+                    if (availableWhisper.path !== config.whisperModelSize &&
+                        !await saveConfig("whisper_model_size", availableWhisper.value || availableWhisper.id)) return;
+                    await saveConfig("transcribe_model", "whisperx");
+                  }}>使用已安装的 {modelPresentation(availableWhisper).title}</button>}
+              </div>
+          ) : config.transcribeModel !== "whisper_api" && (
+            <>
+              {whisperBlocked && availableWhisper &&
+                <button className="inline-setting" onClick={() =>
+                  void saveConfig("whisper_model_size", availableWhisper.value || availableWhisper.id)
+                }>使用已安装的 {modelPresentation(availableWhisper).title}</button>}
+              {localWhisper && selectedModel && !selectedModel.downloaded && selectedModel.downloadable &&
+                <WhisperDownload model={selectedModel} onRefresh={refreshModels} />}
+                  {whisperBlocked && transcribe2?.downloaded &&
+                    (config.sourceLanguage === "auto" || transcribe2.languages?.includes(config.sourceLanguage)) &&
+                    <button className="mt-2 text-[12px] text-accent" onClick={() => void saveConfig("transcribe_model", "transcribe2")}>
+                      使用已安装的 Transcribe 2
+                    </button>}
+              <InspectorDisclosure title="高级设置">
+                <button className="inline-setting" onClick={() => openModels("asr")}>语音识别设置</button>
                 {config.transcribeModel === "whisperx" && (
                   <div>
-                    <FieldLabel label="时间轴对齐" value="按源语言自动匹配" />
+                    <FieldLabel label="时间轴对齐" value={manualAlignment ? "手动指定" : "按源语言自动匹配"} />
                     <div className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-border bg-background/70 p-3">
                       <div className="flex min-w-0 items-center gap-3">
                         <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md ${
@@ -554,7 +641,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
                         </span>
                         <div className="min-w-0">
                           <p className="text-[11px] font-semibold text-text-primary">
-                            {config.whisperxAlignmentStrategy === "manual"
+                            {manualAlignment
                               ? selectedAlignModel?.language_name || "手动指定模型"
                               : config.sourceLanguage === "auto"
                                 ? "识别语言后自动匹配"
@@ -564,8 +651,8 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
                             {selectedAlignModel
                               ? `${selectedAlignModel.downloaded ? "本地已就绪" : "尚未下载"} · ${selectedAlignModel.align_model}`
                               : config.sourceLanguage === "auto"
-                                ? "首次使用对应语言时按需加载"
-                                : "当前语言没有推荐模型，请在设置中手动选择"}
+                                ? "可以选择使用原生时间轴"
+                                : manualAlignment ? alignValue : "当前语言没有推荐模型，可使用原生时间轴"}
                           </p>
                         </div>
                       </div>
@@ -634,131 +721,9 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
                   disabled={config.speakerDiarization !== "off"}
                   onChange={(value) => void saveConfig("enable_audio_enhancement", value)}
                 />
-                </InspectorDisclosure>
-              </div>
-            )}
-          </Panel>
-
-          <Panel title="说话人识别" icon="solar:users-group-rounded-bold-duotone">
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-
-                  <p className="mt-1 text-[10px] leading-4 text-text-muted">
-                    区分对话角色，保留短促插话。
-                  </p>
-                </div>
-                <span className={`shrink-0 rounded-md px-2 py-1 text-[9px] font-semibold ${
-                  config.speakerDiarization === "off"
-                    ? "bg-background text-text-muted"
-                    : diarizationReady
-                    ? "bg-emerald-50 text-emerald-700"
-                    : "bg-amber-50 text-amber-700"
-                }`}>
-                  {config.speakerDiarization === "off"
-                    ? "未启用"
-                    : diarizationReady
-                    ? "已就绪"
-                    : "需要模型"}
-                </span>
-              </div>
-
-              <div className="inspector-segments" role="group" aria-label="多人语音识别模式">
-                <span aria-hidden="true" className="inspector-segment-selection" style={{ transform: `translateX(${["off", "two", "auto", "fixed"].indexOf(config.speakerDiarization) * 100}%)` }} />
-                {([["off", "关闭"], ["two", "双人"], ["auto", "自动"], ["fixed", "指定人数"]] as const).map(([value, label]) => (
-                  <button
-                    key={value}
-                    onClick={() => void saveConfig("speaker_diarization", value)}
-                    aria-pressed={config.speakerDiarization === value}
-                    className="inspector-segment"
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              {config.speakerDiarization === "auto" && (
-                <p className="rounded-md bg-background px-3 py-2 text-[10px] leading-4 text-text-muted">
-                  自动识别 1–10 位说话人
-                </p>
-              )}
-
-              {config.speakerDiarization === "two" && (
-                <p className="rounded-md bg-background px-3 py-2 text-[10px] leading-4 text-text-muted">
-                  以两位主要对话者为基准，也允许广告或插播中出现短暂的第三声音。
-                </p>
-              )}
-
-              {config.speakerDiarization === "fixed" && (
-                <label className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
-                  <span>
-                    <span className="block text-[11px] font-semibold text-text-primary">说话人数</span>
-                    <span className="mt-0.5 block text-[9px] text-text-muted">严格按指定人数聚类，适合人数确定且无插播的素材</span>
-                  </span>
-                  <input
-                    type="number"
-                    min={2}
-                    max={10}
-                    step={1}
-                    value={config.speakerCount}
-                    onChange={(event) => {
-                      const count = Math.max(2, Math.min(10, Number(event.target.value) || 2));
-                      void saveConfig("speaker_count", count);
-                    }}
-                    className="input-field h-9 w-20 text-center"
-                    aria-label="说话人数"
-                  />
-                </label>
-              )}
-
-              {config.speakerDiarization !== "off" && (
-                <InspectorDisclosure open={!diarizationReady} title={<>{diarizationReady ? "模型与凭据 · 已就绪" : "配置说话人模型"}</>}><div className="space-y-3 pt-3">
-                  {speakerModels.map((model) => (
-                    <ModelRow
-                      key={model.id}
-                      model={model}
-                      active={Boolean(model.downloaded)}
-                      downloading={downloadingModel === model.id}
-                      progress={downloadProgress[model.id]}
-                      onSelect={() => undefined}
-                      onDownload={() => void downloadModel(model.id)}
-                    />
-                  ))}
-                  {!speakerModels.length && (
-                    <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[10px] leading-4 text-amber-800">
-                      未找到 Community-1 模型配置，请检查后端模型清单。
-                    </p>
-                  )}
-                  <label className="block space-y-1.5">
-                    <span className="text-[11px] font-medium text-text-muted">Hugging Face Token</span>
-                    <input
-                      type="password"
-                      value={huggingfaceToken}
-                      onChange={(event) => setHuggingfaceToken(event.target.value)}
-                      onBlur={(event) => {
-                        const token = event.target.value.trim();
-                        if (token) {
-                          void saveConfig("huggingface_token", token).then((saved) => {
-                            if (saved) {
-                              setHuggingfaceTokenConfigured(true);
-                              setHuggingfaceToken("");
-                            }
-                          });
-                        }
-                      }}
-                      placeholder={huggingfaceTokenConfigured ? "已保存，需要更换时重新填写" : "首次下载 Community-1 时填写 hf_..."}
-                      autoComplete="off"
-                      className="input-field"
-                    />
-                  </label>
-                  <p className="text-[10px] leading-4 text-text-muted">
-                    多人模式使用原始音轨，以保护较弱声音。
-                  </p>
-                </div></InspectorDisclosure>
-              )}
-            </div>
-          </Panel>
-
+              </InspectorDisclosure>
+            </>
+          )}
           {missingAlignmentModels.length > 0 && (
             <section
               className="rounded-lg border border-amber-200 bg-amber-50 p-4"
@@ -776,7 +741,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
                   <p className="mt-1 text-[10px] leading-4 text-amber-800">
                     {hybridLanguageAttention
                       ? "主语言转录已经保留。下载对应模型后，将只补录这些外语区间并生成词级时间轴。"
-                      : "转录内容已经保留。下载对应的对齐模型可生成更准确的词级时间轴；直接继续则对这些语种使用句段时间轴。"}
+                      : "转录内容已经保留。下载对应的对齐模型可生成更准确的词级时间轴；直接继续将保留原生时间轴。"}
                   </p>
                 </div>
               </div>
@@ -839,7 +804,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
                   onClick={() => void resolveAlignmentDecision("continue")}
                   className="h-9 rounded-md border border-amber-300 bg-white px-3 text-[10px] font-semibold text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-wait disabled:opacity-60"
                 >
-                  使用句段时间轴
+                  使用原生时间轴
                 </button>
                 {canIgnoreMissingLanguages && (
                   <button
@@ -857,7 +822,7 @@ function TranscribeWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) 
 
 
 
-          {fileInfo && <MediaCompactInfo info={fileInfo} />}
+
         </Inspector>
       </div>
     </WorkspaceFrame>
@@ -877,6 +842,19 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
     taskProgress,
     taskStatus,
   } = useAppStore();
+  const { subtitleInspector, setSubtitleInspector } = useUiStore();
+  const audio = useCueAudio();
+  const documentReview = useAppStore((state) => state.documentReview);
+  useEffect(() => () => setSubtitleInspector(null), [subtitleFile, setSubtitleInspector]);
+  const { preset, setPreset } = useUiStore();
+  const split = preset ? preset === "split" || preset === "both" : config.needOptimize;
+  const translate = preset ? preset === "translate" || preset === "both" : config.needTranslate;
+  const showProcess = (next: "split" | "translate") => {
+    if (subtitleInspector === "processing" && preset === next) { setSubtitleInspector(null); return; }
+    setPreset(next);
+    setSubtitleInspector("processing");
+  };
+  const [reviewKey, setReviewKey] = useState<string | null>(null);
   const [promptFocused, setPromptFocused] = useState(false);
   const [subtitleFocusRequest, setSubtitleFocusRequest] = useState<{
     id: number;
@@ -891,6 +869,18 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
       config.llmProvider,
     [config.llmProvider]
   );
+  const issues = useMemo(() => {
+    const all = buildReviewIssues(subtitles, quality, documentReview)
+      .sort((a,b) => PRIORITIES.indexOf(priorityOf(a.kind)) - PRIORITIES.indexOf(priorityOf(b.kind)) || a.originalId - b.originalId);
+    return all;
+  }, [subtitles, quality, documentReview]);
+  const pending = issues.filter((issue) => !issue.acknowledged);
+  const urgent = pending.filter((issue) => priorityOf(issue.kind) !== "advice");
+  const reviewIssue = subtitleInspector === "review" ? issues.find((issue) => issue.key === reviewKey) : undefined;
+  const target = TARGET_LANGUAGES.find(([id]) => id === config.targetLanguage)?.[1] || config.targetLanguage;
+  const service = config.translator === "llm" ? llmProviderName : TRANSLATORS.find(([id]) => id === config.translator)?.[1] || config.translator;
+  const model = config.translator === "llm" ? config.llmModel || service : service;
+  const processingLabel = config.needTranslate ? `${target} · ${model}` : config.needOptimize ? "仅优化断句" : "选择处理步骤";
   const [checkSelection, setCheckSelection] = useState<{ key: QualityKey; file: string | null } | null>(null);
   const activeCheck = checkSelection?.file === subtitleFile ? checkSelection?.key : null;
   const checkIds = activeCheck ? quality.ids[activeCheck] : null;
@@ -901,7 +891,19 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
     const index = current < 0 ? 0 : (current + direction + ids.length) % ids.length;
     setSubtitleFocusRequest({ id: ids[index], token: ++focusTokenRef.current });
   };
+  const focusIssue = (key: string | null) => {
+    setReviewKey(key);
+    setCheckSelection(null);
+    const id = issues.find((issue) => issue.key === key)?.ids[0];
+    setSubtitleFocusRequest(id === undefined ? null : { id, token: ++focusTokenRef.current });
+  };
+  const openReview = () => {
+    if (subtitleInspector === "review") { setSubtitleInspector(null); return; }
+    focusIssue(pending[0]?.key ?? null);
+    setSubtitleInspector("review");
+  };
   const selectCheck = (key: QualityKey) => {
+    setSubtitleInspector(null);
     useAppStore.getState().deselectAll();
     setCheckSelection({ key, file: subtitleFile });
     const id = quality.ids[key][0];
@@ -939,7 +941,7 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
   const startSubtitle = useCallback(async () => {
     try { await configApi.flush(); }
     catch (err) { setError(err instanceof Error ? err.message : "配置保存失败"); return; }
-    const { config, subtitleFile, videoFile } = useAppStore.getState();
+    const { config, subtitleFile, videoFile, reviewMedia } = useAppStore.getState();
     if (!subtitleFile) {
       setError("请先导入或生成字幕文件");
       setStep("import");
@@ -947,23 +949,34 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
     }
     await startTask("subtitle", {
       subtitle_file: subtitleFile,
-      media_file: videoFile || undefined,
+      media_file: reviewMedia || videoFile || undefined,
       target_language: config.targetLanguage,
       translator: config.translator,
       llm_provider: config.llmProvider,
       llm_model: config.llmModel,
-      need_optimize: config.needOptimize,
-      need_translate: config.needTranslate,
-      need_reflect: config.needReflect,
+      need_optimize: split,
+      need_translate: translate,
+      need_reflect: translate && config.needReflect,
       custom_prompt: config.customPrompt,
     });
-  }, [setError, setStep, startTask]);
+  }, [setError, setStep, startTask, split, translate]);
 
   return (
-    <WorkspaceFrame meta={STEP_META.subtitle}>
+    <WorkspaceFrame meta={STEP_META.subtitle} compact>
       <div className="workspace-layout">
         <section className="min-h-0 overflow-hidden rounded-2xl border border-border bg-surface shadow-sm">
           <SubtitlePanel
+            audio={audio} reviewIds={reviewIssue?.ids} reviewPriority={reviewIssue && priorityOf(reviewIssue.kind)}
+            workspaceActions={!!subtitles.length && <div role="group" className="workflow-actions" aria-label="字幕处理">
+              <button type="button" disabled={isProcessing} aria-expanded={subtitleInspector === "processing" && split && !translate} data-command="split" onClick={() => showProcess("split")}><Icon icon="solar:scissors-linear" width={16}/>断句</button>
+              <button type="button" disabled={isProcessing} aria-expanded={subtitleInspector === "processing" && translate}
+                title={`翻译设置 · ${processingLabel}`} data-command="translate" onClick={() => showProcess("translate")}><svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.55">
+                  <path d="M2 5h10M7 2.4V5m3 0a15 15 0 0 1-7.5 9.5M4.2 8.4a14 14 0 0 0 5.4 5M10.5 17.4 14 8.7l3.5 8.7m-5.8-2.9h4.6"/>
+                </svg>翻译</button>
+              <button type="button" className="review-entry" data-command="review" aria-expanded={subtitleInspector === "review"} onClick={openReview}><Icon icon="solar:checklist-linear" width={16}/>
+                审校{!!urgent.length && <span data-priority={priorityOf(urgent[0].kind)}>{urgent.length}</span>}
+              </button>
+            </div>}
             startTask={startTask}
             focusRequest={subtitleFocusRequest}
             checkFilter={activeCheck && !isProcessing ? {
@@ -972,17 +985,17 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
               onPrevious: () => navigateCheck(-1), onNext: () => navigateCheck(1),
               onClear: () => { setCheckSelection(null); setSubtitleFocusRequest(null); },
             } : null}
-            showPrompt={false}
-            showTranslateActions={false}
           />
         </section>
 
-        <Inspector title="字幕处理" footer={
+        <Inspector subtitle title={subtitleInspector === "review" ? "字幕审校" : "处理选项"}
+          description={subtitleInspector === "review" ? "" : "确认本次步骤后开始处理"}
+          footer={subtitleInspector === "review" ? null :
           <TaskActionCard
             title="字幕处理任务"
             description={subtitleFile ? subtitleFile.split("/").pop() || subtitleFile : "请先导入或生成字幕"}
-            primaryLabel={taskStatus === "running" ? "处理中" : config.needTranslate ? (config.needOptimize ? "优化并翻译" : "开始翻译") : "优化断句"}
-            disabled={!subtitleFile || isProcessing || (!config.needOptimize && !config.needTranslate)}
+            primaryLabel={taskStatus === "running" ? "处理中" : translate ? (split ? "断句并翻译" : "开始翻译") : "开始断句"}
+            disabled={!subtitleFile || isProcessing || (!split && !translate)}
             progress={taskProgress}
             message={taskMessage}
             running={isProcessing}
@@ -992,15 +1005,21 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
             onCancel={cancelTask}
           />
         }>
+          {subtitleInspector === "review" ? <>
+            <SubtitleReviewPanel audio={audio} issues={issues} selected={reviewKey} onChoose={focusIssue} startTask={startTask} />
+            <InspectorDisclosure title="本地检查明细">
+              <SubtitleChecks quality={quality} active={activeCheck} onSelect={selectCheck} processing={isProcessing} />
+            </InspectorDisclosure>
+          </> : <>
           <Panel title="处理步骤" icon="solar:magic-stick-3-bold-duotone">
             <div className="inspector-rows">
-              <ToggleLine label="优化断句" description="按语义调整分段和字幕长度" checked={config.needOptimize} onChange={(value) => void saveConfig("need_optimize", value)} />
-              <ToggleLine label="翻译" description="生成目标语言字幕" checked={config.needTranslate} onChange={(value) => void saveConfig("need_translate", value)} />
+              <ToggleLine label="优化断句" description="按语义调整分段和字幕长度" checked={split} onChange={(value) => setPreset(value ? (translate ? "both" : "split") : (translate ? "translate" : "none"))} />
+              <ToggleLine label="翻译" description="生成目标语言字幕" checked={translate} onChange={(value) => setPreset(value ? (split ? "both" : "translate") : (split ? "split" : "none"))} />
               <div>
                 <ToggleLine
                   label="翻译复核"
                   description="完成初译后再次检查完整性和表达"
-                  disabled={!config.needTranslate}
+                  disabled={!translate}
                   checked={config.needReflect}
                   onChange={(value) => void saveConfig("need_reflect", value)}
                 />
@@ -1008,7 +1027,17 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
             </div>
           </Panel>
 
-          <div className={`inspector-reveal ${config.needTranslate ? "is-open" : ""}`} inert={!config.needTranslate} aria-hidden={!config.needTranslate}>
+          {preset && (split || translate) && (split !== config.needOptimize || translate !== config.needTranslate) &&
+            <button className="inline-setting" onClick={async () => {
+              try {
+                await configApi.update("need_optimize", split);
+                setConfig({ needOptimize: split });
+                await configApi.update("need_translate", translate);
+                setConfig({ needTranslate: translate });
+                useAppStore.getState().addToast("已保存默认处理步骤", "success");
+              } catch (error) { setError(error instanceof Error ? error.message : "默认步骤未保存"); }
+            }}>将当前步骤设为默认</button>}
+          <div className={`inspector-reveal ${translate ? "is-open" : ""}`} inert={!translate} aria-hidden={!translate}>
             <div className="inspector-reveal-content">
           <Panel title="翻译配置" icon="solar:chat-round-like-bold-duotone">
             <div className="inspector-rows">
@@ -1078,33 +1107,81 @@ function SubtitleWorkspace({ startTask, cancelTask }: WorkflowWorkspaceProps) {
 
             </div>
           </div>
-          <Panel title="字幕检查" icon="solar:chart-2-bold-duotone">
-            <SubtitleChecks quality={quality} active={activeCheck} onSelect={selectCheck} processing={isProcessing} />
-          </Panel>
 
-
+          </>}
         </Inspector>
       </div>
     </WorkspaceFrame>
   );
 }
 
-function Inspector({ children, title, footer }: { children: React.ReactNode; title: string; footer: React.ReactNode }) {
-  const { inspectorOpen: open, toggleInspector } = useUiStore();
-  return <aside className="workspace-inspector" inert={!open} aria-label="处理选项">
+function Inspector({ children, title, footer, description = "修改后自动保存为后续任务默认值", subtitle = false }: { children: React.ReactNode; title: string; footer: React.ReactNode; description?: string; subtitle?: boolean }) {
+  const { inspectorOpen, toggleInspector, subtitleInspector, setSubtitleInspector, inspectorWidth, setInspectorWidth } = useUiStore();
+  const open = subtitle ? !!subtitleInspector : inspectorOpen;
+  const resize = useResizeHandle();
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const aside = panel.current;
+    const layout = aside?.parentElement;
+    const editor = layout?.querySelector<HTMLElement>(":scope > section");
+    if (!open || !subtitle || !aside || !layout || !editor) return;
+    const opener = editor.querySelector<HTMLElement>(".workflow-actions [aria-expanded=true]");
+    const adjust = () => {
+      const floating = getComputedStyle(aside).position === "absolute";
+      if (floating === editor.inert) return;
+      editor.inert = floating;
+      if (floating) {
+        aside.setAttribute("role", "dialog");
+        aside.setAttribute("aria-modal", "true");
+        aside.querySelector<HTMLButtonElement>(".inspector-close")?.focus({ preventScroll: true });
+      } else {
+        aside.removeAttribute("role");
+        aside.removeAttribute("aria-modal");
+      }
+    };
+    const observer = new ResizeObserver(adjust);
+    observer.observe(layout);
+    adjust();
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !(e.target instanceof HTMLElement && e.target.closest("textarea, input, select"))) {
+        setSubtitleInspector(null);
+        if (!editor.inert) opener?.focus();
+      }
+    };
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("keydown", close);
+      observer.disconnect();
+      if (editor.inert) {
+        editor.inert = false;
+        aside.removeAttribute("role");
+        aside.removeAttribute("aria-modal");
+        opener?.focus({ preventScroll: true });
+      }
+    };
+  }, [open, subtitle, title, setSubtitleInspector]);
+  useEffect(() => { if (open) panel.current?.querySelector(".inspector-scroll")?.scrollTo(0, 0); }, [open, title]);
+  return <>
+  {subtitle && open && <button tabIndex={-1} aria-label="关闭浮动侧栏" className="panel-scrim" onClick={() => setSubtitleInspector(null)} />}
+  <aside ref={panel} className="workspace-inspector" inert={!open} aria-label={title}>
+    <div className="inspector-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin={260} aria-valuemax={440} aria-valuenow={Math.round(inspectorWidth)} tabIndex={0}
+      onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
+      onPointerDown={(event) => resize(event, (delta) => setInspectorWidth(inspectorWidth - delta))}
+      onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); setInspectorWidth(inspectorWidth + (event.key === "ArrowLeft" ? 12 : -12)); } }} />
     <header className="inspector-header">
-      <div><h2>{title}</h2><p>修改后自动保存为后续任务默认值</p></div>
-      <button type="button" className="inspector-close" onClick={() => { toggleInspector(); document.querySelector<HTMLElement>(".workspace-heading h1")?.focus(); }} aria-label="收起处理选项" title="收起处理选项"><Icon icon="solar:alt-arrow-right-linear" width={16} /></button>
+      <div><h2>{title}</h2>{description && <p>{description}</p>}</div>
+      <button type="button" className="inspector-close" onClick={() => { if (subtitle) setSubtitleInspector(null); else toggleInspector(); (document.querySelector<HTMLElement>('[aria-label="搜索字幕"]') || document.querySelector<HTMLElement>(".workspace-heading h1"))?.focus(); }} aria-label={"收起" + title} title={"收起" + title}><Icon icon="solar:alt-arrow-right-linear" width={16} /></button>
     </header>
     <div className="inspector-scroll">{children}</div>
-    <footer className="inspector-footer">{footer}</footer>
-  </aside>;
+    {footer && <footer className="inspector-footer">{footer}</footer>}
+  </aside></>;
 }
 
-function WorkspaceFrame({ children, meta }: { children: React.ReactNode; meta: (typeof STEP_META)[WorkflowStep] }) {
-  const inspectorOpen = useUiStore((state) => state.inspectorOpen);
-  return <div className={`workspace-frame ${inspectorOpen ? "" : "inspector-hidden"}`}>
-    <div className="workspace-heading"><h1 tabIndex={-1}>{meta.title}</h1><p>{meta.description}</p></div>
+function WorkspaceFrame({ children, meta, compact = false }: { children: React.ReactNode; meta: (typeof STEP_META)[WorkflowStep]; compact?: boolean }) {
+  const inspectorOpen = useUiStore((state) => compact ? !!state.subtitleInspector : state.inspectorOpen);
+  const inspectorWidth = useUiStore((state) => state.inspectorWidth);
+  return <div style={{ "--inspector-width": `${inspectorWidth}px` } as React.CSSProperties} className={`workspace-frame ${compact ? "subtitle-workspace" : ""} ${inspectorOpen ? "" : "inspector-hidden"}`}>
+    {meta !== STEP_META.import && <div className="workspace-heading"><h1 tabIndex={-1}>{meta.title}</h1><p>{meta.description}</p></div>}
     <div className="min-h-0 flex-1 workspace-content">{children}</div>
   </div>;
 }
@@ -1135,98 +1212,11 @@ function FieldLabel({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ModelSummary({ model, fallback }: { model?: AsrModelInfo; fallback: string }) {
-  const display = modelPresentation(model ?? { name: fallback.split(/[\\/]/).pop() || "未选择模型", id: fallback, downloaded: false });
-  return <div className="current-model-summary">
-    <span className="model-eyebrow">当前转录模型</span>
-    <strong>{display.title}</strong>
-    <p>{[display.variant, model ? display.status : "状态待确认"].filter(Boolean).join(" · ")}</p>
-    <small>{display.hint}</small>
-    <InspectorDisclosure title={<>模型详情</>}>
-      <dl className="model-details">
-        <dt>运行方式</dt><dd>{model?.type.toUpperCase() || "由当前引擎决定"}</dd>
-        <dt>资源大小</dt><dd>{model?.size || "未知"}</dd>
-        <dt>原始名称</dt><dd>{model?.name || fallback}</dd>
-        <dt>文件位置或标识</dt><dd>{model?.path || model?.value || model?.id || fallback}</dd>
-      </dl>
-    </InspectorDisclosure>
+function ReadinessLine({ label, ready, value }: { label: string; ready: boolean; value: string }) {
+  return <div className="readiness-line" data-ready={ready}>
+    <Icon icon={ready ? "solar:check-circle-linear" : "solar:info-circle-linear"} width={16} />
+    <span>{label}</span><strong>{value}</strong>
   </div>;
-}
-
-function ModelChip({ active, downloading, model, onDownload, onSelect, progress }: {
-  active: boolean; downloading: boolean; model: AsrModelInfo;
-  onDownload: () => void; onSelect: () => void; progress?: number;
-}) {
-  const display = modelPresentation(model);
-  const canSelect = model.downloaded || model.state === "on_demand";
-  const unavailable = !canSelect && model.downloadable === false;
-  return <button type="button" className="model-option" aria-pressed={active}
-    disabled={downloading || unavailable} onClick={canSelect ? onSelect : onDownload}>
-    <span className="model-option-heading"><strong>{display.title}</strong><span className="model-option-action">{downloading ? "下载中" : canSelect ? (active ? "✓ 当前" : "") : unavailable ? "不可下载" : "下载"}</span></span>
-    <span className="model-option-hint">{display.hint}</span>
-    <span className="model-option-meta">{[display.variant, model.size, downloading ? (progress == null ? "正在下载" : `正在下载 ${Math.round(progress)}%`) : display.status].filter(Boolean).join(" · ")}</span>
-    {downloading && <span className={`model-download-track${progress == null ? " is-indeterminate" : ""}`} role="progressbar" aria-label={`${display.title}下载进度`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: progress == null ? "35%" : `${Math.max(0, Math.min(100, progress))}%` }} /></span>}
-  </button>;
-}
-
-function ModelRow({
-  active,
-  downloading,
-  model,
-  onDownload,
-  onSelect,
-  progress,
-}: {
-  active: boolean;
-  downloading: boolean;
-  model: AsrModelInfo;
-  onDownload: () => void;
-  onSelect: () => void;
-  progress?: number;
-}) {
-  return (
-    <div className={`rounded-xl border p-3 ${active ? "border-accent bg-accent-dim" : "border-border bg-background"}`}>
-      <div className="flex items-center justify-between gap-3">
-        <button onClick={onSelect} className="min-w-0 text-left">
-          <p className="truncate text-[13px] font-semibold text-text-primary">{model.name || model.id}</p>
-          <p className="mt-0.5 text-[11px] text-text-muted">{model.size} · {model.type}</p>
-        </button>
-        <button
-          onClick={model.downloaded ? onSelect : onDownload}
-          className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
-            model.downloaded ? "bg-emerald-50 text-emerald-700" : "bg-accent text-white"
-          }`}
-        >
-          {model.downloaded ? "可用" : downloading ? (progress == null ? "下载中" : `${progress}%`) : "下载"}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function MediaCompactInfo({ info }: { info: FileInfo }) {
-  return (
-    <Panel title="素材摘要" icon="solar:video-library-bold-duotone">
-      <div className="space-y-2 text-[12px]">
-        <InfoLine label="文件" value={info.filename} />
-        <InfoLine label="时长" value={formatDuration(info.duration)} />
-        <InfoLine label="大小" value={formatSize(info.size)} />
-        <InfoLine
-          label="画面"
-          value={info.video ? `${info.video.width}x${info.video.height} · ${info.video.codec}` : "无视频流"}
-        />
-      </div>
-    </Panel>
-  );
-}
-
-function InfoLine({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-lg bg-background px-3 py-2">
-      <span className="shrink-0 text-text-muted">{label}</span>
-      <span className="min-w-0 truncate text-right font-medium text-text-primary">{value}</span>
-    </div>
-  );
 }
 
 function LiveSubtitleList({

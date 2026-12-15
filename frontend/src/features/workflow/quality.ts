@@ -18,7 +18,7 @@ export function analyzeSubtitleQuality(subtitles: SubtitleSegment[]): SubtitleQu
   const ids: SubtitleQuality["ids"] = { timeline: [], reading: [], missing: [], continuous: [], long: [] };
   const reasons: SubtitleQuality["reasons"] = { timeline: {}, reading: {}, missing: {}, continuous: {}, long: {} };
   const add = (key: QualityKey, id: number, reason: string) => {
-    if (!ids[key].includes(id)) ids[key].push(id);
+    if (!Object.hasOwn(reasons[key], id)) ids[key].push(id);
     reasons[key][id] = [reasons[key][id], reason].filter(Boolean).join("；");
   };
   subtitles.forEach((sub, index) => {

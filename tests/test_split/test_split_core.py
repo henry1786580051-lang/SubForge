@@ -788,3 +788,20 @@ class TestEdgeCases:
         splitter = SubtitleSplitter(thread_num=1000, model="gpt-4o-mini")
         assert splitter.thread_num == 1000
         assert splitter.executor is not None
+
+
+def test_resplit_prompt_preserves_identifiers_decimals_and_numeric_punctuation(monkeypatch):
+    source = "The X-T6 and G16E-GTS weigh 1,234.5 grams; GR4 runs 60:40."
+    requests = []
+
+    def echo(**kwargs):
+        requests.append(kwargs["text"])
+        return [kwargs["text"]]
+
+    monkeypatch.setattr("subforge.core.split.split.split_by_llm", echo)
+    result = SubtitleSplitter(1, "offline").split_subtitle(
+        ASRData([ASRDataSeg(source, 10, 6000)], granularity="sentence")
+    )
+    assert requests == [source]
+    assert " ".join(s.text for s in result) == source
+    assert [w.text for s in result for w in s.words] == source.split()

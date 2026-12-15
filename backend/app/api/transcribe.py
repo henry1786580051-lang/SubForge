@@ -18,13 +18,18 @@ from app.core.task_manager import TaskResourceBusyError, task_manager
 from app.security import grant_path, validate_path
 from app.services.task_runtime import create_pipeline_context, schedule_background_task
 from subforge.application import subtitle_preview_segments
+from subforge.core.asr import transcribe2_model as t2
 from subforge.core.asr.alignment_models import (
     ALIGNMENT_MODEL_BY_ID,
+    ALIGNMENT_MODEL_BY_NAME,
     ALIGNMENT_MODELS,
-    alignment_model_for_language,
+    DEFAULT_EN_ALIGNMENT,
     alignment_model_path,
     is_alignment_model_ready,
+    is_torch_checkpoint_ready,
     normalize_alignment_language,
+    normalize_alignment_model,
+    resolve_alignment_model,
 )
 from subforge.core.asr.faster_whisper import (
     find_faster_whisper_model_dir,
@@ -41,6 +46,7 @@ from subforge.core.asr.speaker_embedding_models import (
 from subforge.core.asr.whisperx_asr import (
     MLX_WHISPER_MODELS,
     is_valid_mlx_model_dir,
+    mlx_model_key,
     resolve_mlx_model,
 )
 
@@ -49,6 +55,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _background_tasks: set[asyncio.Task] = set()
+_local_asr_downloads: dict[Path, str] = {}
 _model_test_lock = asyncio.Lock()
 _model_download_locks: dict[str, asyncio.Lock] = {}
 
@@ -228,7 +235,9 @@ MLX_MODEL_SIZES = {
 
 class TranscribeRequest(BaseModel):
     file_path: str = Field(max_length=4096)
-    model: Literal["whisper_cpp", "whisperx", "faster_whisper", "whisper_api"] = "whisper_cpp"
+    model: Literal["transcribe2", "whisper_cpp", "whisperx", "faster_whisper", "whisper_api"] = (
+        "whisper_cpp"
+    )
     language: str = Field(default="auto", min_length=1, max_length=32)
     device: str = Field(default="auto", max_length=32)
     n_threads: int = Field(default=4, ge=1, le=128)
@@ -268,6 +277,7 @@ def _build_transcribe_config(
 
     model_map = {
         "whisper_cpp": "WhisperCpp",
+        "transcribe2": "Transcribe 2",
         "whisperx": "WhisperX",
         "faster_whisper": "FasterWhisper ✨",
         "whisper_api": "Whisper [API] ✨",
@@ -297,16 +307,7 @@ def _build_transcribe_config(
     config.enable_audio_enhancement = (
         configured_enhancement if enable_audio_enhancement is None else enable_audio_enhancement
     )
-    alignment_strategy = get_config_value("whisperx_alignment_strategy", "auto")
-    automatic_source_language = normalize_alignment_language(language) in {"", "auto"}
-    config.whisperx_align_model = (
-        get_config_value(
-            "whisperx_align_model",
-            "WAV2VEC2_ASR_LARGE_LV60K_960H",
-        )
-        if alignment_strategy == "manual" and not automatic_source_language
-        else ""
-    )
+    config.whisperx_align_model = _alignment_override(language)
     config.whisperx_batch_size = int(get_config_value("whisperx_batch_size", 8) or 8)
     config.detect_additional_languages = bool(
         get_config_value("detect_additional_languages", False)
@@ -317,16 +318,18 @@ def _build_transcribe_config(
         "diarization_model", "pyannote/speaker-diarization-community-1"
     )
     config.diarization_token = get_config_value("huggingface_token", "")
-    config.diarization_model_dir = str(_get_models_dir())
+    model_dir = str(_get_models_dir())
+    config.diarization_model_dir = model_dir
+    config.faster_whisper_model_dir = model_dir
     config.faster_whisper_ff_mdx_kim2 = bool(get_config_value("ff_mdx_kim2", False))
 
-    model_dir = str(get_config_value("whisper_model_dir", "") or "").strip()
-    config.faster_whisper_model_dir = (
-        str(Path(model_dir).expanduser()) if model_dir else str(_get_models_dir())
-    )
-
     model_size = str(get_config_value("whisper_model_size", "large-v3") or "large-v3")
-    if model_id == "whisper_cpp":
+    if model_id == "transcribe2":
+        config.whisperx_model = model_size
+        config.need_word_time_stamp = True
+        config.enable_audio_enhancement = False
+        config.detect_additional_languages = False
+    elif model_id == "whisper_cpp":
         try:
             config.whisper_model = WhisperModelEnum(model_size)
         except ValueError:
@@ -360,6 +363,24 @@ async def start_transcription(req: TranscribeRequest):
         raise HTTPException(status_code=403, detail="Access denied")
     if not file_path.exists():
         raise HTTPException(status_code=400, detail="File not found")
+    if req.model == "transcribe2":
+        if not t2.supported():
+            raise HTTPException(status_code=400, detail="Transcribe 2 需要 Apple Silicon Mac")
+        if req.language not in ("auto", *t2.LANGUAGES):
+            raise HTTPException(
+                status_code=400, detail="当前语言不支持 Transcribe 2，请切换到 WhisperX"
+            )
+        if not await asyncio.to_thread(t2.ready, _get_models_dir() / t2.MODEL_ID):
+            raise HTTPException(status_code=400, detail="请先在识别模型中下载或修复 Transcribe 2")
+    if req.model == "whisperx" and _apple_mlx():
+        from app.api.config import get_config_value
+
+        configured = str(get_config_value("whisper_model_size", "large-v3") or "large-v3")
+        _, _, ready = await asyncio.to_thread(_local_whisper, configured, _get_models_dir())
+        if not ready:
+            raise HTTPException(
+                status_code=400, detail="Whisper 主模型未就绪。请先下载，或切换到已安装的模型。"
+            )
     req = req.model_copy(update={"file_path": str(file_path)})
 
     try:
@@ -406,6 +427,8 @@ async def _run_transcription(task_id: str, req: TranscribeRequest):
         context.checkpoint()
 
         config = _build_transcribe_config(req.model, req.language)
+        if req.model == "transcribe2":
+            config.source_media_path = req.file_path
         cancel_event = threading.Event()
         config.cancel_event = cancel_event
 
@@ -555,7 +578,7 @@ async def _run_transcription(task_id: str, req: TranscribeRequest):
             suffix = "_recovery" if blocking_issues else ""
             subtitle_path = work_dir / f"{video_stem}{suffix}.srt"
             context.checkpoint()
-            result.save(str(subtitle_path))
+            subtitle_path = await run_blocking(result.save_new_srt, subtitle_path)
             grant_path(str(subtitle_path))
             result.save_language_metadata(str(subtitle_path))
             result.save_timing_metadata(
@@ -611,17 +634,29 @@ async def _run_transcription(task_id: str, req: TranscribeRequest):
             PathLib(partial_srt_path).unlink(missing_ok=True)
 
 
-def _get_models_dir() -> Path:
-    """Get the whisper models directory, respecting user config."""
+def configured_models_dir() -> Path:
+    """Resolve the active directory without creating it during diagnostics."""
+    from app.api.config import get_config_value
+    from subforge.config import APPDATA_PATH
+
+    custom_dir = str(get_config_value("whisper_model_dir", "") or "").strip()
+    return Path(custom_dir).expanduser() if custom_dir else APPDATA_PATH / "models"
+
+
+def _alignment_override(language: str) -> str:
     from app.api.config import get_config_value
 
-    custom_dir = get_config_value("whisper_model_dir", "")
-    if custom_dir:
-        models_dir = Path(custom_dir)
-    else:
-        from subforge.config import APPDATA_PATH
+    if normalize_alignment_language(language) in {"", "auto"}:
+        return ""
+    if get_config_value("whisperx_alignment_strategy", "auto") != "manual":
+        return ""
+    return normalize_alignment_model(
+        get_config_value("whisperx_align_model", DEFAULT_EN_ALIGNMENT.model_name)
+    )
 
-        models_dir = APPDATA_PATH / "models"
+
+def _get_models_dir() -> Path:
+    models_dir = configured_models_dir()
     models_dir.mkdir(parents=True, exist_ok=True)
     return models_dir
 
@@ -634,6 +669,19 @@ def _alignment_model_path(model_id: str, models_dir: Path) -> Path:
 def _alignment_model_ready(model_id: str, models_dir: Path) -> bool:
     spec = ALIGNMENT_MODEL_BY_ID[model_id]
     return is_alignment_model_ready(spec, models_dir)
+
+
+def _apple_mlx() -> bool:
+    return platform.system() == "Darwin" and platform.machine().lower() == "arm64"
+
+
+def _local_whisper(value: str, root: Path) -> tuple[str, str, bool]:
+    path = resolve_mlx_model(value, root)
+    return mlx_model_key(value), path, is_valid_mlx_model_dir(path)
+
+
+def _mlx_cache_dir(root: Path, key: str) -> Path:
+    return root / ("models--" + MLX_WHISPER_MODELS[key].replace("/", "--"))
 
 
 def _current_model_status() -> dict:
@@ -650,6 +698,7 @@ def _current_model_status() -> dict:
     model_value = str(get_config_value("whisper_model_size", default_model) or default_model)
     models_dir = _get_models_dir()
     engine_names = {
+        "transcribe2": "Transcribe 2",
         "whisperx": "WhisperX",
         "whisper_cpp": "Whisper.cpp",
         "faster_whisper": "FasterWhisper",
@@ -679,20 +728,30 @@ def _current_model_status() -> dict:
         "testable": True,
     }
 
-    if engine == "whisperx":
-        if model_value == "mlx-large-v3":
-            model_value = "large-v3"
-        uses_mlx = platform.system() == "Darwin" and platform.machine().lower() == "arm64"
+    if engine == "transcribe2":
+        entry = _transcribe2_entry(models_dir, engine)
+        ready = entry["downloaded"]
+        runtime = t2.supported() and importlib.util.find_spec("mlx_audio") is not None
+        status.update(
+            model_id=t2.MODEL_ID,
+            model_name=entry["name"],
+            model_value=t2.MODEL_ID,
+            model_path=entry["path"],
+            resolved_model=entry["path"],
+            model_ready=ready,
+            model_state=entry["state"],
+            platform_supported=t2.supported(),
+            runtime_ready=runtime,
+            testable=ready and runtime,
+            alignment_ready=ready,
+            alignment_model="原生逐词时间",
+            model_message=entry["detail"] if runtime else "当前安装包缺少 Transcribe 2 运行环境",
+        )
+    elif engine == "whisperx":
+        uses_mlx = _apple_mlx()
         if uses_mlx:
-            resolved = resolve_mlx_model(model_value)
-            resolved_path = Path(resolved).expanduser()
-            local_ready = is_valid_mlx_model_dir(resolved_path)
-            if local_ready:
-                for candidate in MLX_WHISPER_MODELS:
-                    candidate_resolved = Path(resolve_mlx_model(candidate)).expanduser()
-                    if candidate_resolved == resolved_path:
-                        model_value = candidate
-                        break
+            model_value, resolved, local_ready = _local_whisper(model_value, models_dir)
+            resolved_path = Path(resolved)
             runtime_ready = (
                 importlib.util.find_spec("mlx_whisper") is not None
                 and importlib.util.find_spec("whisperx") is not None
@@ -707,22 +766,13 @@ def _current_model_status() -> dict:
                 and importlib.util.find_spec("faster_whisper") is not None
             )
         platform_supported = uses_mlx or platform.system() in {"Windows", "Linux"}
-        alignment_strategy = str(get_config_value("whisperx_alignment_strategy", "auto") or "auto")
         source_language = normalize_alignment_language(
             str(get_config_value("source_language", "auto") or "auto")
         )
-        configured_align_model = str(
-            get_config_value("whisperx_align_model", "WAV2VEC2_ASR_LARGE_LV60K_960H") or ""
-        )
-        if alignment_strategy == "manual":
-            align_spec = next(
-                (spec for spec in ALIGNMENT_MODELS if spec.model_name == configured_align_model),
-                None,
-            )
-        elif source_language and source_language != "auto":
-            align_spec = alignment_model_for_language(source_language)
-        else:
-            align_spec = None
+        override = _alignment_override(source_language)
+        configured_align_model = resolve_alignment_model(source_language, override)
+        alignment_strategy = "manual" if override and override == configured_align_model else "auto"
+        align_spec = ALIGNMENT_MODEL_BY_NAME.get(configured_align_model or "")
         align_path = _alignment_model_path(align_spec.id, models_dir) if align_spec else Path()
         status.update(
             {
@@ -738,10 +788,12 @@ def _current_model_status() -> dict:
                 "resolved_model": resolved,
                 "model_path": str(resolved_path) if local_ready else "",
                 "model_ready": local_ready,
-                "model_state": "ready" if local_ready else "on_demand",
+                "model_state": "ready" if local_ready else ("missing" if uses_mlx else "on_demand"),
                 "model_message": (
                     "本地模型已验证，转录时直接使用"
                     if local_ready
+                    else "请先下载 Whisper 主模型或选择已安装的模型"
+                    if uses_mlx
                     else "首次测试或转录时将自动下载"
                 ),
                 "alignment_model": (
@@ -764,9 +816,14 @@ def _current_model_status() -> dict:
                 ),
                 "platform_supported": platform_supported,
                 "runtime_ready": runtime_ready,
-                "testable": platform_supported and runtime_ready,
+                "testable": platform_supported and runtime_ready and (local_ready or not uses_mlx),
             }
         )
+        if uses_mlx and local_ready and not status["alignment_ready"] and source_language != "auto":
+            if align_spec is not None or alignment_strategy != "manual":
+                status["model_message"] = (
+                    "主模型已就绪，将使用 Whisper 原生时间轴。可选下载对齐模型。"
+                )
     elif engine == "whisper_cpp":
         from subforge.core.asr.whisper_cpp import detect_whisper_executable
 
@@ -840,7 +897,7 @@ def _current_model_status() -> dict:
 @router.get("/model-status")
 async def get_model_status():
     """Return the exact engine and model that the next transcription will use."""
-    return _current_model_status()
+    return await asyncio.to_thread(_current_model_status)
 
 
 @router.post("/test-model")
@@ -849,7 +906,7 @@ async def test_current_model():
     if _model_test_lock.locked():
         raise HTTPException(status_code=409, detail="模型测试正在运行")
 
-    status = _current_model_status()
+    status = await asyncio.to_thread(_current_model_status)
     if not status["testable"]:
         return {**status, "ok": False, "error": status["model_message"]}
 
@@ -864,7 +921,7 @@ async def test_current_model():
         status["engine"],
         "en",
         enable_audio_enhancement=False,
-        need_word_time_stamp=status["engine"] == "whisperx",
+        need_word_time_stamp=status["engine"] in {"whisperx","transcribe2"},
     )
     started = time.monotonic()
     try:
@@ -890,6 +947,36 @@ async def test_current_model():
         return {**_current_model_status(), "ok": False, "error": str(exc)[:300]}
 
 
+def _transcribe2_entry(root: Path, engine: str) -> dict:
+    from app.api.config import get_config_value
+    from subforge.core.asr.transcribe2 import local_reviewer
+
+    path = root / t2.MODEL_ID
+    ready = t2.ready(path)
+    reviewer = local_reviewer(root, str(get_config_value("whisper_model_size", "") or ""))
+    return dict(
+        id=t2.MODEL_ID,
+        value=t2.MODEL_ID,
+        category="transcribe2",
+        type="mlx",
+        name="Transcribe 2 · BF16",
+        size="4.34 GB",
+        selected=engine == "transcribe2",
+        downloaded=ready,
+        downloadable=t2.supported(),
+        path=str(path),
+        reviewer_ready=bool(reviewer),
+        languages=list(t2.LANGUAGES),
+        download_task_id=_local_asr_downloads.get(path),
+        state="ready" if ready else "invalid" if path.exists() else "missing",
+        detail="本地完整性校验通过"
+        if ready
+        else "模型校验未通过，请修复"
+        if path.exists()
+        else "请先下载 Transcribe 2",
+    )
+
+
 @router.get("/models")
 async def list_whisper_models():
     """List available local ASR models and their download status."""
@@ -904,21 +991,22 @@ async def list_whisper_models():
     )
     selected_engine = str(get_config_value("transcribe_model", default_engine) or default_engine)
     selected_model = str(get_config_value("whisper_model_size", "large-v3") or "large-v3")
-    if selected_model == "mlx-large-v3":
-        selected_model = "large-v3"
-    uses_mlx = platform.system() == "Darwin" and platform.machine().lower() == "arm64"
-    selected_resolved = (
-        resolve_mlx_model(selected_model)
-        if selected_engine == "whisperx" and uses_mlx
-        else selected_model
-    )
-    selected_align = str(get_config_value("whisperx_align_model", "") or "")
-    alignment_strategy = str(get_config_value("whisperx_alignment_strategy", "auto") or "auto")
+    uses_mlx = _apple_mlx()
+    selected_resolved = selected_model
+    if uses_mlx:
+        selected_model, selected_resolved, selected_ready = _local_whisper(
+            selected_model, models_dir
+        )
     selected_language = normalize_alignment_language(
         str(get_config_value("source_language", "auto") or "auto")
     )
+    selected_align = resolve_alignment_model(
+        selected_language, _alignment_override(selected_language)
+    )
     selected_diarization = str(get_config_value("speaker_diarization", "off") or "off")
     result = []
+    if t2.supported():
+        result.append(await asyncio.to_thread(_transcribe2_entry, models_dir, selected_engine))
     for model_id, info in WHISPER_CPP_MODELS.items():
         model_path = models_dir / f"ggml-{model_id}.bin"
         result.append(
@@ -938,9 +1026,11 @@ async def list_whisper_models():
         )
     for model_value, repo in MLX_WHISPER_MODELS.items():
         if uses_mlx:
-            resolved = resolve_mlx_model(model_value)
+            if selected_model == model_value:
+                resolved, local_ready = selected_resolved, selected_ready
+            else:
+                _, resolved, local_ready = _local_whisper(model_value, models_dir)
             model_path = Path(resolved).expanduser()
-            local_ready = is_valid_mlx_model_dir(model_path)
         else:
             local_model = find_faster_whisper_model_dir(model_value, models_dir)
             resolved = str(local_model) if local_model is not None else model_value
@@ -961,14 +1051,42 @@ async def list_whisper_models():
                 "type": "mlx" if uses_mlx else "ctranslate2",
                 "size": MLX_MODEL_SIZES.get(model_value, ""),
                 "downloaded": local_ready,
-                "downloadable": False,
+                "downloadable": uses_mlx,
+                "download_task_id": _local_asr_downloads.get(
+                    _mlx_cache_dir(models_dir, model_value)
+                )
+                if uses_mlx
+                else None,
                 "path": str(model_path) if local_ready else "",
                 "resolved_model": resolved if local_ready else repo if uses_mlx else model_value,
                 "selected": selected_engine == "whisperx"
                 and (selected_model == model_value or selected_resolved == resolved),
-                "state": "ready" if local_ready else "on_demand",
-                "detail": ("本地模型已验证" if local_ready else "首次测试或转录时自动下载"),
+                "state": "ready" if local_ready else ("missing" if uses_mlx else "on_demand"),
+                "detail": (
+                    "本地模型已验证"
+                    if local_ready
+                    else "请先下载 Whisper 模型"
+                    if uses_mlx
+                    else "首次测试或转录时自动下载"
+                ),
             }
+        )
+    if uses_mlx and selected_model not in MLX_WHISPER_MODELS:
+        result.append(
+            dict(
+                id="mlx-custom",
+                value=selected_model,
+                name=Path(selected_model).name,
+                category="whisperx",
+                type="mlx",
+                size="",
+                selected=selected_engine == "whisperx",
+                downloadable=False,
+                downloaded=selected_ready,
+                path=selected_resolved if selected_ready else "",
+                state="ready" if selected_ready else "missing",
+                detail="本地模型已验证" if selected_ready else "自定义路径已失效，请更换模型",
+            )
         )
     for model_id, info in FASTER_WHISPER_MODELS.items():
         model_value = info["value"]
@@ -993,14 +1111,7 @@ async def list_whisper_models():
     for model_id, info in WHISPERX_MODELS.items():
         model_path = _alignment_model_path(model_id, models_dir)
         ready = _alignment_model_ready(model_id, models_dir)
-        selected = selected_engine == "whisperx" and (
-            (alignment_strategy == "manual" and selected_align == info["align_model"])
-            or (
-                alignment_strategy == "auto"
-                and selected_language != "auto"
-                and selected_language == info["language"]
-            )
-        )
+        selected = selected_engine == "whisperx" and selected_align == info["align_model"]
         result.append(
             {
                 "id": model_id,
@@ -1076,7 +1187,11 @@ class DownloadModelRequest(BaseModel):
 @router.post("/download-model")
 async def download_whisper_model(req: DownloadModelRequest):
     """Start downloading a local ASR model."""
-    if req.model_id in WHISPER_CPP_MODELS:
+    if req.model_id == t2.MODEL_ID:
+        if not t2.supported():
+            raise HTTPException(status_code=400, detail="Transcribe 2 需要 Apple Silicon Mac")
+        model_path = _get_models_dir() / t2.MODEL_ID
+    elif req.model_id in WHISPER_CPP_MODELS:
         models_dir = _get_models_dir()
         model_path = models_dir / f"ggml-{req.model_id}.bin"
     elif req.model_id in WHISPERX_MODELS:
@@ -1091,15 +1206,22 @@ async def download_whisper_model(req: DownloadModelRequest):
     elif req.model_id in FASTER_WHISPER_MODELS:
         models_dir = _get_models_dir()
         model_path = models_dir / req.model_id
-    elif req.model_id.startswith("mlx-"):
-        raise HTTPException(
-            status_code=400,
-            detail="MLX 模型会在首次测试或转录时自动下载，无需在此手动下载。",
-        )
+    elif req.model_id.startswith("mlx-") and req.model_id[4:] in MLX_WHISPER_MODELS:
+        if not _apple_mlx():
+            raise HTTPException(status_code=400, detail="MLX Whisper 需要 Apple Silicon Mac")
+        model_path = _mlx_cache_dir(_get_models_dir(), req.model_id[4:])
     else:
         raise HTTPException(status_code=400, detail=f"Unknown model: {req.model_id}")
 
-    if req.model_id in DIARIZATION_MODELS:
+    if req.model_id == t2.MODEL_ID:
+        model_ready = await asyncio.to_thread(t2.ready, model_path)
+    elif req.model_id.startswith("mlx-"):
+        _, resolved, model_ready = await asyncio.to_thread(
+            _local_whisper, req.model_id[4:], model_path.parent
+        )
+        if model_ready:
+            return {"status": "already_exists", "path": resolved}
+    elif req.model_id in DIARIZATION_MODELS:
         from subforge.core.asr.speaker_diarization import is_diarization_model_dir
 
         model_ready = is_diarization_model_dir(model_path)
@@ -1108,14 +1230,20 @@ async def download_whisper_model(req: DownloadModelRequest):
     elif req.model_id in FASTER_WHISPER_MODELS:
         model_ready = is_faster_whisper_model_dir(model_path)
     elif req.model_id in WHISPERX_MODELS:
-        model_ready = _alignment_model_ready(req.model_id, models_dir)
+        model_ready = await asyncio.to_thread(_alignment_model_ready, req.model_id, models_dir)
     else:
         model_ready = model_path.exists()
     if model_ready:
         return {"status": "already_exists", "path": str(model_path)}
 
+    track = req.model_id == t2.MODEL_ID or req.model_id.startswith("mlx-")
+    if track and model_path in _local_asr_downloads:
+        return {"task_id": _local_asr_downloads[model_path], "status": "started"}
     task = task_manager.create_task("download_model")
     task_obj = asyncio.create_task(_download_model(task.id, req.model_id, model_path))
+    if track:
+        _local_asr_downloads[model_path] = task.id
+        task_obj.add_done_callback(lambda _: _local_asr_downloads.pop(model_path, None))
     task_manager.register_running_task(task.id, task_obj)
     _background_tasks.add(task_obj)
     task_obj.add_done_callback(_background_tasks.discard)
@@ -1124,11 +1252,68 @@ async def download_whisper_model(req: DownloadModelRequest):
 
 
 def _report_download(task_id: str, data: dict):
-    message = {"waiting": "等待网络响应…", "retrying": "正在重新传输…"}.get(data["phase"], "正在下载…")
+    message = {"waiting": "等待网络响应…", "retrying": "正在重新传输…"}.get(
+        data["phase"], "正在下载…"
+    )
     task_manager.update_progress(task_id, data.get("progress") or 0, message, download=data)
 
 
+async def _download_mlx_whisper(task_id: str, key: str, cache: Path):
+    """Only an explicit download task may contact the Hub for MLX weights."""
+    from subforge.core.utils.model_download import run_cancellable_model_download
+
+    try:
+        task_manager.update_progress(task_id, 0, f"正在下载 Whisper {key}…")
+        cancel = threading.Event()
+        path = await run_blocking(
+            partial(
+                run_cancellable_model_download,
+                progress_callback=lambda data: _report_download(task_id, data),
+            ),
+            "huggingface_snapshot",
+            dict(
+                repo_id=MLX_WHISPER_MODELS[key],
+                cache_dir=str(cache.parent),
+                allow_patterns=[
+                    "config.json",
+                    "weights.safetensors",
+                    "weights.npz",
+                    "model.safetensors",
+                    "*.tiktoken",
+                ],
+            ),
+            cancel,
+            on_cancel=cancel.set,
+        )
+        task_manager.update_progress(task_id, 99, "正在校验 Whisper 模型…")
+        if not await asyncio.to_thread(is_valid_mlx_model_dir, path):
+            raise RuntimeError("Whisper 配置或权重不完整，请重试")
+        task_manager.complete_task(task_id, {"path": path})
+    except Exception as exc:
+        logger.exception("MLX Whisper download failed")
+        task_manager.fail_task(task_id, f"Whisper 模型下载失败。{str(exc)[:160]}")
+
+
 async def _download_model(task_id: str, model_id: str, dest: Path):
+    if model_id.startswith("mlx-"):
+        await _download_mlx_whisper(task_id, model_id[4:], dest)
+        return
+    if model_id == t2.MODEL_ID:
+        from app.services.transcribe2_download import download
+
+        def notify(message, progress):
+            task_manager.update_progress(
+                task_id, progress["progress"] or 0, message, download=progress
+            )
+
+        try:
+            async with _model_download_locks.setdefault(str(dest), asyncio.Lock()):
+                await download(dest, notify)
+            task_manager.complete_task(task_id, {"path": str(dest)})
+        except Exception as exc:
+            logger.exception("Transcribe 2 download failed")
+            task_manager.fail_task(task_id, f"Transcribe 2 下载失败，重试可续传。{str(exc)[:160]}")
+        return
     if model_id in DIARIZATION_MODELS:
         await _download_diarization_model(task_id, model_id, dest)
         return
@@ -1161,7 +1346,9 @@ async def _download_model(task_id: str, model_id: str, dest: Path):
     download_lock = _model_download_locks.setdefault(str(dest), asyncio.Lock())
     try:
         async with download_lock:
-            if dest.exists():
+            alignment = model_id in WHISPERX_MODELS
+            ready = await asyncio.to_thread(is_torch_checkpoint_ready, dest) if alignment else dest.exists()
+            if ready:
                 task_manager.complete_task(task_id, {"path": str(dest)})
                 return
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1203,7 +1390,11 @@ async def _download_model(task_id: str, model_id: str, dest: Path):
             task_manager.update_progress(task_id, 99, "正在校验模型文件…")
             if downloaded == 0 or (total > 0 and downloaded != total):
                 raise RuntimeError("Model download was empty or incomplete")
+            if alignment and not await asyncio.to_thread(is_torch_checkpoint_ready, tmp_dest):
+                raise RuntimeError("对齐模型文件不完整或校验失败，原文件已保留")
             tmp_dest.replace(dest)
+            if alignment and not await asyncio.to_thread(_alignment_model_ready, model_id, dest.parent):
+                raise RuntimeError("对齐模型未就绪，请重试")
             task_manager.complete_task(task_id, {"path": str(dest)})
     except asyncio.CancelledError:
         tmp_dest.unlink(missing_ok=True)

@@ -540,6 +540,23 @@ def test_call_to_action_correction_accepts_unique_self_media_evidence():
     ]
 
 
+def test_following_drive_route_and_xc60_video_do_not_create_channel_alias():
+    source = [
+        "Today we drive this new 2028 Volvo XC90.",
+        "I guess we'll just follow the drive route.",
+        "I drove the XC60 yesterday. Check out the XC60 video.",
+    ]
+    assert _document_call_to_action_entity_candidates(source) == []
+    candidates = _document_call_to_action_entity_candidates([*source, "Subscribe to Night."])
+    assert _confirm_call_to_action_entity_corrections(candidates, []) == []
+
+
+def test_subscription_alias_cannot_overwrite_a_word_elsewhere_in_document():
+    source = ["This B1M documentary was filmed for B1M.", "We drive at night.",
+              "Make sure you subscribe to Night."]
+    assert _document_call_to_action_entity_candidates(source) == []
+
+
 def test_call_to_action_correction_rejects_ambiguous_channel_identity():
     candidates = [
         {

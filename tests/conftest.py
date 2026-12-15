@@ -4,14 +4,24 @@ import ast
 import json
 import os
 import re
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List
 
 import pytest
 
-from subforge.core.asr.asr_data import ASRData, ASRDataSeg
-from subforge.core.translate import SubtitleProcessData, TargetLanguage
-from subforge.core.utils import cache
+from subforge import config as _config
+
+# Cache handles are opened at module import. Each pytest worker needs its own
+# root before importing ASR or translator modules, including during collection.
+_test_cache = tempfile.TemporaryDirectory(prefix="subforge-pytest-cache-")
+_config.CACHE_PATH = Path(_test_cache.name) / "cache"
+_config.SUBTITLE_METADATA_PATH = Path(_test_cache.name) / "metadata"
+
+from subforge.core.asr.asr_data import ASRData, ASRDataSeg  # noqa: E402
+from subforge.core.translate import SubtitleProcessData, TargetLanguage  # noqa: E402
+from subforge.core.utils import cache  # noqa: E402
 
 # Disable cache for testing
 cache.disable_cache()
@@ -27,6 +37,8 @@ def isolate_global_caches():
         cache.get_translate_cache(),
         cache.get_diarization_cache(),
     ):
+        if not Path(cache_instance.directory).resolve().is_relative_to(Path(_test_cache.name).resolve()):
+            raise RuntimeError("Refusing to clear a non-test cache")
         cache_instance.clear()
     yield
     cache.disable_cache()

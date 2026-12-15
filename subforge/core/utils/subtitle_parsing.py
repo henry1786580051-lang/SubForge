@@ -209,7 +209,7 @@ def split_bilingual_lines(text_lines: list[str]) -> tuple[str, str] | None:
     return left_text, right_text
 
 
-_SPEAKER_PATTERN = re.compile(r"^\[(说话人\d+|Speaker \d+)\]\s*")
+_SPEAKER_PATTERN = re.compile(r"^\[(说话人\d+|Speaker \d+|Navigation)\]\s*")
 
 
 def parse_subtitle_text(text: str) -> tuple[str, str, str]:
@@ -221,6 +221,11 @@ def parse_subtitle_text(text: str) -> tuple[str, str, str]:
         if match:
             speaker = match.group(1)
             lines[0] = lines[0][match.end() :]
+            # Older bilingual exports prefixed every line with the same role.
+            for i in range(1, len(lines)):
+                prefix = _SPEAKER_PATTERN.match(lines[i])
+                if prefix and prefix.group(1) == speaker:
+                    lines[i] = lines[i][prefix.end():]
     bilingual = split_bilingual_lines(lines)
     if bilingual:
         return bilingual[0], bilingual[1], speaker

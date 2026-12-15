@@ -89,7 +89,7 @@ def _highest_disagreement_windows(
             key: value / total if total else 0.0 for key, value in components.items()
         }
         disagreement = sum(component_rates.values())
-        dominant_error = max(component_rates, key=component_rates.get)
+        dominant_error = max(component_rates, key=component_rates.__getitem__)
         windows.append(
             {
                 "start_seconds": round(start, 3),

@@ -143,6 +143,10 @@ def extract_english_boundary_features(left: str, right: str) -> EnglishBoundaryF
             flags=re.IGNORECASE,
         )
     )
+    if tail in {"this", "that"} and re.match(r"^so\s+(?:it|we|i|they|you)\b", normalized_right, re.I):
+        complete_demonstrative_object |= bool(
+            re.search(r"\b(?:on|with|for)\s+(?:this|that)[,;:]?$", normalized_left, re.I)
+        )
     complete_own_idiom = bool(
         tail == "own"
         and re.search(
@@ -162,12 +166,12 @@ def extract_english_boundary_features(left: str, right: str) -> EnglishBoundaryF
         )
     )
     complete_predicative_adjective = bool(
-        head in {"and", "but", "or"}
-        and bool(CLAUSE_RE.search(normalized_left))
+        ((head in {"and", "but", "or"} and CLAUSE_RE.search(normalized_left))
+         or re.match(r"^it['’]s\s+just\s+that\b", normalized_right, re.I))
         and re.search(
             r"\b(?:am|is|are|was|were|be|been|being|become(?:s|d)?|"
             r"feel(?:s|t)?|look(?:s|ed)?|remain(?:s|ed)?|seem(?:s|ed)?)\s+"
-            r"(?:quite\s+|rather\s+|really\s+|so\s+|too\s+|very\s+)?"
+            r"(?:(?:quite|rather|really|pretty|so|too|very)\s+)?"
             rf"{re.escape(tail)}[,;:]?$",
             semantic_left,
             re.IGNORECASE,

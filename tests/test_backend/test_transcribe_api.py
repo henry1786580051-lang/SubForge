@@ -42,7 +42,7 @@ def test_model_status_reports_detected_local_mlx_model(tmp_path, monkeypatch):
     monkeypatch.setattr(
         transcribe_api,
         "resolve_mlx_model",
-        lambda model: str(local_model) if model in {str(local_model), "large-v3"} else model,
+        lambda model, model_dir=None: str(local_model) if model in {str(local_model), "large-v3"} else model,
     )
     monkeypatch.setattr(
         transcribe_api, "is_valid_mlx_model_dir", lambda path: Path(path) == local_model
@@ -79,7 +79,7 @@ def test_model_list_uses_stable_mlx_ids_and_selection(tmp_path, monkeypatch):
     monkeypatch.setattr(
         transcribe_api,
         "resolve_mlx_model",
-        lambda model: str(local_model)
+        lambda model, model_dir=None: str(local_model)
         if model in {str(local_model), "large-v3"}
         else f"mlx-community/{model}",
     )
@@ -176,7 +176,7 @@ def test_model_list_exposes_language_specific_alignment_models(tmp_path, monkeyp
     assert chinese["selected"] is False
 
 
-def test_huggingface_alignment_cache_is_reported_ready(tmp_path):
+def test_huggingface_alignment_cache_is_reported_ready(tmp_path, monkeypatch):
     models_dir = tmp_path / "models"
     model_id = "whisperx-align-ko"
     cache_path = transcribe_api._alignment_model_path(model_id, models_dir)
@@ -185,6 +185,8 @@ def test_huggingface_alignment_cache_is_reported_ready(tmp_path):
     (snapshot / "config.json").write_text("{}", encoding="utf-8")
     (snapshot / "model.safetensors").write_bytes(b"weights")
 
+    assert not transcribe_api._alignment_model_ready(model_id, models_dir)
+    monkeypatch.setattr("subforge.core.asr.alignment_models._MIN_TORCH_BYTES", 1)
     assert transcribe_api._alignment_model_ready(model_id, models_dir) is True
 
 
@@ -198,6 +200,7 @@ def test_japanese_alignment_model_uses_configured_model_root(tmp_path):
 
 
 def test_huggingface_alignment_download_uses_whisperx_cache_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr("subforge.core.asr.alignment_models._MIN_TORCH_BYTES", 1)
     models_dir = tmp_path / "models"
     model_id = "whisperx-align-ko"
     completed = {}
@@ -421,3 +424,102 @@ def test_http_model_download_reports_bytes_then_clears_eta(tmp_path, monkeypatch
     assert any(item.message == "正在校验模型文件…" and item.download is None for item in seen)
     assert manager.get_task(task.id).status == "completed"
     assert not list(tmp_path.glob("*.part"))
+
+
+def test_desktop_alignment_probe_uses_active_model_root(tmp_path, monkeypatch, capsys):
+    import launcher
+
+    values = _config_values(tmp_path)
+    values.update(whisper_model_dir="  ~/custom models  ", source_language="en")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(config_module, "get_config_value", values.get)
+    monkeypatch.setattr(subforge_config, "APPDATA_PATH", tmp_path / "managed")
+    root = tmp_path / "custom models"
+    filename = transcribe_api.DEFAULT_EN_ALIGNMENT.filename
+    (tmp_path / "managed/models").mkdir(parents=True)
+    (tmp_path / "managed/models" / filename).write_bytes(b"other root")
+
+    launcher._print_asr_model_diagnostics()
+    assert "(unavailable)" in capsys.readouterr().out
+    assert not root.exists()
+    config = transcribe_api._build_transcribe_config("whisperx", "en")
+    assert config.faster_whisper_model_dir == config.diarization_model_dir == str(root)
+    path = root / filename
+    path.touch()
+    launcher._print_asr_model_diagnostics()
+    assert f"{path} (unavailable)" in capsys.readouterr().out
+    import zipfile
+
+    monkeypatch.setattr("subforge.core.asr.alignment_models._MIN_TORCH_BYTES", 1)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("archive/data.pkl", b"header")
+        archive.writestr("archive/data/0", b"weights")
+    launcher._print_asr_model_diagnostics()
+    log = capsys.readouterr().out
+    assert f"{path} (ready)" in log and "Transcribe 2 timing:" in log
+    status = transcribe_api._current_model_status()
+    assert status["alignment_path"] == str(path) and status["alignment_ready"]
+    values["whisper_model_dir"] = "  "
+    assert transcribe_api.configured_models_dir() == tmp_path / "managed/models"
+
+
+def test_alignment_alias_and_automatic_language_match_runtime_and_catalog(tmp_path, monkeypatch):
+    values = _config_values(tmp_path)
+    spec = transcribe_api.DEFAULT_EN_ALIGNMENT
+    values.update(whisperx_alignment_strategy="manual", whisperx_align_model=spec.id)
+    monkeypatch.setattr(config_module, "get_config_value", values.get)
+    for language, expected in [("en", spec.id), ("auto", ""), ("ko", "whisperx-align-ko")]:
+        values["source_language"] = language
+        config = transcribe_api._build_transcribe_config("whisperx", language)
+        status = transcribe_api._current_model_status()
+        models = asyncio.run(transcribe_api.list_whisper_models())
+        selected = [m["id"] for m in models if m["type"] == "alignment" and m["selected"]]
+        assert selected == ([expected] if expected else [])
+        assert status["alignment_model_id"] == expected
+        assert status["alignment_strategy"] == ("manual" if language == "en" else "auto")
+        assert config.whisperx_align_model == ("" if language == "auto" else spec.model_name)
+    values.update(source_language="en", whisperx_align_model=str(tmp_path / spec.filename))
+    assert transcribe_api._current_model_status()["alignment_model_id"] == spec.id
+
+
+def test_corrupt_alignment_download_is_verified_and_serialized(tmp_path, monkeypatch):
+    import io
+    import zipfile
+
+    import httpx
+    from app.core.task_manager import TaskManager
+
+    manager = TaskManager()
+    monkeypatch.setattr(transcribe_api, "task_manager", manager)
+    monkeypatch.setattr(transcribe_api, "_get_models_dir", lambda: tmp_path)
+    monkeypatch.setattr("subforge.core.asr.alignment_models._MIN_TORCH_BYTES", 1)
+    spec = transcribe_api.DEFAULT_EN_ALIGNMENT
+    destination = tmp_path / spec.filename
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("archive/data.pkl", b"header")
+        archive.writestr("archive/data/0", b"weights")
+    good = stream.getvalue()
+    damaged = good.replace(b"weights", b"damaged")
+    responses = [damaged, good]
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=responses.pop(0)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+
+    async def run():
+        request = transcribe_api.DownloadModelRequest(model_id=spec.id)
+        destination.touch()
+        task = await transcribe_api.download_whisper_model(request)
+        await asyncio.gather(*list(transcribe_api._background_tasks))
+        assert manager.get_task(task["task_id"]).status == "failed"
+        assert destination.read_bytes() == b""
+        destination.write_bytes(b"x")
+        assert not transcribe_api._alignment_model_ready(spec.id, tmp_path)
+        tasks = [manager.create_task("download_model") for _ in range(2)]
+        await asyncio.gather(*(transcribe_api._download_model(t.id, spec.id, destination) for t in tasks))
+        assert all(manager.get_task(t.id).status == "completed" for t in tasks)
+        assert (await transcribe_api.download_whisper_model(request))["status"] == "already_exists"
+        assert not responses and destination.read_bytes() == good
+        assert not list(tmp_path.glob("*.part"))
+
+    asyncio.run(run())

@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from desktop_dialogs import choose_input_file, configure_native_language
+from desktop_session import DesktopDocuments
 
 _NULL_STREAMS = []
 
@@ -252,7 +253,7 @@ def check_backend_runtime(timeout_seconds: float = 30.0) -> None:
         server_thread.join(timeout=5.0)
 
 
-class Api:
+class Api(DesktopDocuments):
     """API exposed to the pywebview JavaScript context."""
 
     def get_desktop_state(self):
@@ -297,7 +298,7 @@ class Api:
                 return {"ok": False, "error": "No window available"}
             print(f"[Api] save_file called: {default_filename}")
             result = webview.windows[0].create_file_dialog(
-                webview.SAVE_DIALOG,
+                webview.FileDialog.SAVE,
                 save_filename=default_filename,
             )
             print(f"[Api] dialog result: {result}")
@@ -315,6 +316,22 @@ class Api:
             print(f"[Api] save_file error: {e}")
             traceback.print_exc()
             return {"ok": False, "error": str(e)}
+
+    def reveal_subtitle(self, file_path: str):
+        """Show the editor's subtitle in the system file manager."""
+        from app.security import validate_path
+
+        from subforge.core.utils.platform_utils import reveal_in_explorer
+
+        try:
+            path = validate_path(file_path)
+            if not path.is_file() or path.suffix.lower() not in {".srt", ".vtt", ".ass", ".ssa"}:
+                return {"ok": False, "error": "找不到字幕文件"}
+            if not reveal_in_explorer(str(path)):
+                return {"ok": False, "error": f"无法打开文件位置：{path}"}
+            return {"ok": True, "path": str(path)}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
 
     def open_logs_folder(self):
         """Open the persistent diagnostics directory in the system file manager."""
@@ -335,6 +352,37 @@ class Api:
             return {"ok": True, "path": str(LOG_PATH)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+
+def _check_entry_points(*functions) -> None:
+    """Report missing runtime functions before the first real desktop task."""
+    if not all(callable(function) for function in functions):
+        raise RuntimeError("Packaged dependency exposes a non-callable entry point")
+
+
+def _print_asr_model_diagnostics() -> None:
+    """Inspect the same user-selected model root as the desktop transcription API."""
+    from app.api.config import get_config_value
+    from app.api.transcribe import configured_models_dir
+
+    from subforge.core.asr.alignment_models import (
+        DEFAULT_EN_ALIGNMENT,
+        alignment_model_path,
+        is_alignment_model_ready,
+    )
+    from subforge.core.asr.whisperx_asr import resolve_mlx_model
+
+    root = configured_models_dir()
+    spec = DEFAULT_EN_ALIGNMENT
+    path = alignment_model_path(spec, root)
+    ready = is_alignment_model_ready(spec, root)
+    print(f"ASR model directory: {root}")
+    print(f"Selected ASR: {get_config_value('transcribe_model', 'whisperx')}")
+    print(f"Default MLX model: {resolve_mlx_model('large-v3', root)}")
+    print(f"Default English align model: {spec.model_name}")
+    print(f"Optional English alignment: {path} ({'ready' if ready else 'unavailable'})")
+    print("MLX Whisper timing: native word timestamps when alignment is unavailable")
+    print("Transcribe 2 timing: native word timestamps, independent of WhisperX")
 
 
 def main():
@@ -367,6 +415,9 @@ def main():
     import webview
 
     api = Api()
+    if sys.platform == "darwin":
+        import desktop_macos
+        desktop_macos.prepare(url, api)
 
     def on_loaded():
         """Install native chrome before handing the ready signal to the editor."""
@@ -409,6 +460,7 @@ def main():
         )
 
     try:
+        window.events.closing += api._should_close
         window.events.closed += force_exit
     except Exception:
         pass
@@ -448,7 +500,9 @@ if __name__ == "__main__":
                 import soundfile  # noqa: F401
                 import torch  # noqa: F401
                 from df.enhance import enhance as _enhance  # noqa: F401
-                from df.enhance import init_df as _init_df  # noqa: F401
+                from df.enhance import init_df as _init_df
+
+                _check_entry_points(soundfile.read, torch.from_numpy, _enhance, _init_df)
             except Exception:
                 traceback.print_exc()
         audio_path = os.environ.get("SUBFORGE_DENOISE_AUDIO_PATH", "")
@@ -481,6 +535,7 @@ if __name__ == "__main__":
                 resolve_faster_whisper_runtime,
             )
 
+            _check_entry_points(av.open, ctranslate2.get_supported_compute_types, faster_whisper.WhisperModel)
             device, compute_type = resolve_faster_whisper_runtime("auto", "default")
             vad_segments = get_speech_timestamps(np.zeros(16_000, dtype=np.float32))
             if not isinstance(vad_segments, list):
@@ -500,12 +555,16 @@ if __name__ == "__main__":
             install_whisperx_runtime_stubs()
             from whisperx.alignment import align as _align  # noqa: F401
             from whisperx.alignment import load_align_model as _load_align_model  # noqa: F401
-            from whisperx.audio import load_audio as _load_audio  # noqa: F401
+            from whisperx.audio import load_audio as _load_audio
+
+            _check_entry_points(_align, _load_align_model, _load_audio)
 
             # macOS uses MLX Whisper for ASR and WhisperX only for forced
             # alignment. Windows packages WhisperX ASR/FasterWhisper as well.
             if sys.platform == "win32":
-                from whisperx.asr import load_model as _load_model  # noqa: F401
+                from whisperx.asr import load_model as _load_model
+
+                _check_entry_points(_load_model)
 
             print("WhisperX runtime import: ok")
             print("WhisperX forced alignment import: ok")
@@ -521,6 +580,7 @@ if __name__ == "__main__":
             import mlx_whisper  # noqa: F401
             import torch
 
+            _check_entry_points(mlx_whisper.transcribe)
             mlx_probe = mx.array([1.0], dtype=mx.float32) + 1.0
             mx.eval(mlx_probe)
             if float(mlx_probe.item()) != 2.0:
@@ -538,24 +598,15 @@ if __name__ == "__main__":
             install_whisperx_runtime_stubs()
             from whisperx.alignment import align as _align  # noqa: F401
             from whisperx.alignment import load_align_model as _load_align_model  # noqa: F401
-            from whisperx.audio import load_audio as _load_audio  # noqa: F401
+            from whisperx.audio import load_audio as _load_audio
 
-            from subforge.config import MODEL_PATH
-            from subforge.core.asr.whisperx_asr import (
-                DEFAULT_EN_ALIGN_MODEL,
-                default_mlx_model,
-            )
+            _check_entry_points(_align, _load_align_model, _load_audio)
 
-            align_file = MODEL_PATH / "wav2vec2_fairseq_large_lv60k_asr_ls960.pth"
             print("MLX Whisper import: ok")
             print("MLX Metal inference: ok")
             print("PyTorch MPS inference: ok")
             print("WhisperX alignment import: ok")
-            print(f"Default MLX model: {default_mlx_model()}")
-            print(f"Default align model: {DEFAULT_EN_ALIGN_MODEL}")
-            print(
-                f"Align model file: {align_file} ({'found' if align_file.exists() else 'missing'})"
-            )
+            _print_asr_model_diagnostics()
             raise SystemExit(0)
         except Exception:
             traceback.print_exc()
@@ -573,6 +624,7 @@ if __name__ == "__main__":
                 diarize_audio,
             )
 
+            _check_entry_points(Pipeline.from_pretrained)
             segments = ASRData([ASRDataSeg("Hello", 0, 1000)])
             turns = [SpeakerTurn(start_ms=0, end_ms=1000, speaker_id="Speaker 1")]
             assigned = assign_speakers(segments, turns)
@@ -597,7 +649,7 @@ if __name__ == "__main__":
         try:
             from app.main import app
 
-            route_paths = {route.path for route in app.routes}
+            route_paths = {path for route in app.routes if isinstance(path := getattr(route, "path", None), str)}
             required_paths = {
                 "/api/health",
                 "/api/transcribe/start",

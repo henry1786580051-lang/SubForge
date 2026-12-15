@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { FileInfo, SubtitleSegment, TaskAttention } from "@/lib/api";
+import { captureDocumentReview, type DocumentReview } from "../lib/subtitleReview";
 
 export type WorkflowStep = "import" | "transcribe" | "subtitle";
 
@@ -20,6 +21,7 @@ interface AppState {
   setActiveView: (view: ActiveView) => void;
 
   // Video file
+  reviewMedia: string | null;
   videoFile: string | null;
   setVideoFile: (path: string | null) => void;
   fileInfo: FileInfo | null;
@@ -29,16 +31,25 @@ interface AppState {
   subtitleFile: string | null;
   setSubtitleFile: (path: string | null) => void;
   subtitles: SubtitleSegment[];
-  setSubtitles: (segments: SubtitleSegment[]) => void;
+  setSubtitles: (segments: SubtitleSegment[], result?: Record<string, unknown> | null,
+    document?: { subtitleFile: string; reviewMedia?: string | null }) => void;
+  previewOrigin: Pick<AppState, "subtitleFile" | "subtitles" | "subtitleHistory" |
+    "subtitleFuture" | "documentReview" | "selectedIds"> | null;
+  documentReview: DocumentReview;
+  acknowledgeIssue: (key: string, fingerprint: string, acknowledged: boolean) => void;
   documentLoading: boolean;
   subtitleSaving: boolean;
   setPreviewSubtitles: (segments: SubtitleSegment[]) => void;
   savedSubtitles: SubtitleSegment[];
   subtitleDocumentRevision: number;
+  draftChanged: boolean;
+  recoveredDocument: boolean;
   markSubtitlesSaved: (segments: SubtitleSegment[], revision: number, path?: string) => void;
   subtitleHistory: SubtitleSegment[][];
+  subtitleFuture: SubtitleSegment[][];
   commitSubtitles: (segments: SubtitleSegment[]) => void;
   undoSubtitleEdit: () => void;
+  redoSubtitleEdit: () => void;
   updateSubtitle: (id: number, field: "text" | "translated", value: string) => void;
   selectedIds: Set<number>;
   toggleSelect: (id: number) => void;
@@ -116,6 +127,7 @@ export const useAppStore = create<AppState>((set) => ({
   activeView: "workflow",
   setActiveView: (view) => set({ activeView: view }),
 
+  reviewMedia: null,
   videoFile: null,
   setVideoFile: (path) => set({ videoFile: path }),
   fileInfo: null,
@@ -125,21 +137,49 @@ export const useAppStore = create<AppState>((set) => ({
   setSubtitleFile: (path) => set((state) => ({ subtitleFile: path, subtitleDocumentRevision: state.subtitleDocumentRevision + 1 })),
   subtitles: [],
   subtitleHistory: [],
+  subtitleFuture: [],
+  documentReview: captureDocumentReview(null, []),
+  acknowledgeIssue: (key, fingerprint, acknowledged) => set((state) => {
+    if (state.isProcessing || state.documentLoading) return state;
+    const acknowledgements = { ...state.documentReview.acknowledgements };
+    if (acknowledged) acknowledgements[key] = fingerprint;
+    else delete acknowledgements[key];
+    return { documentReview: { ...state.documentReview, acknowledgements } };
+  }),
   documentLoading: false,
   subtitleSaving: false,
-  setPreviewSubtitles: (segments) => set({ subtitles: segments, subtitleHistory: [], selectedIds: new Set() }),
+  previewOrigin: null,
+  // A preview has no writable path. Restore the whole view on exit unless
+  // setSubtitles commits a persisted result in one store transition.
+  setPreviewSubtitles: (segments) => set((state) => ({
+    previewOrigin: state.previewOrigin ?? {
+      subtitleFile: state.subtitleFile, subtitles: state.subtitles, subtitleHistory: state.subtitleHistory,
+      subtitleFuture: state.subtitleFuture, documentReview: state.documentReview, selectedIds: state.selectedIds,
+    },
+    subtitleFile: null, subtitles: segments, subtitleHistory: [], subtitleFuture: [],
+    documentReview: captureDocumentReview(null, []), selectedIds: new Set(),
+  })),
   savedSubtitles: [],
   subtitleDocumentRevision: 0,
-  markSubtitlesSaved: (segments, revision, path) => set((state) => revision === state.subtitleDocumentRevision ? { savedSubtitles: segments, ...(path ? { subtitleFile: path } : {}) } : state),
-  setSubtitles: (segments) => set((state) => ({ subtitles: segments, savedSubtitles: segments, subtitleDocumentRevision: state.subtitleDocumentRevision + 1, subtitleHistory: [], selectedIds: new Set() })),
+  draftChanged: false, recoveredDocument: false,
+  markSubtitlesSaved: (segments, revision, path) => set((state) => revision === state.subtitleDocumentRevision ? { savedSubtitles: segments, recoveredDocument: false, ...(path ? { subtitleFile: path } : {}) } : state),
+  setSubtitles: (segments, result, document) => set((state) => ({ ...document, previewOrigin: null, subtitles: segments, savedSubtitles: segments, recoveredDocument: false, draftChanged: false, documentReview: captureDocumentReview(result, segments), subtitleDocumentRevision: state.subtitleDocumentRevision + 1, subtitleHistory: [], subtitleFuture: [], selectedIds: new Set() })),
   commitSubtitles: (segments) => set((state) => (state.isProcessing || state.documentLoading) ? state : ({
     subtitles: segments,
     subtitleHistory: [...state.subtitleHistory.slice(-29), state.subtitles],
+    subtitleFuture: [],
     selectedIds: new Set(),
   })),
   undoSubtitleEdit: () => set((state) => !state.isProcessing && !state.documentLoading && state.subtitleHistory.length ? ({
     subtitles: state.subtitleHistory[state.subtitleHistory.length - 1],
     subtitleHistory: state.subtitleHistory.slice(0, -1),
+    subtitleFuture: [state.subtitles, ...state.subtitleFuture].slice(0, 30),
+    selectedIds: new Set(),
+  }) : state),
+  redoSubtitleEdit: () => set((state) => !state.isProcessing && !state.documentLoading && state.subtitleFuture.length ? ({
+    subtitles: state.subtitleFuture[0],
+    subtitleFuture: state.subtitleFuture.slice(1),
+    subtitleHistory: [...state.subtitleHistory.slice(-29), state.subtitles],
     selectedIds: new Set(),
   }) : state),
   updateSubtitle: (id, field, value) =>
@@ -148,6 +188,7 @@ export const useAppStore = create<AppState>((set) => ({
       if (!state.subtitles.some((s) => s.id === id && s[field] !== value)) return state;
       return {
         subtitleHistory: [...state.subtitleHistory.slice(-29), state.subtitles],
+        subtitleFuture: [],
         subtitles: state.subtitles.map((s) => s.id === id ? { ...s, [field]: value } : s),
       };
     }),
@@ -176,7 +217,9 @@ export const useAppStore = create<AppState>((set) => ({
   setTaskAttention: (attention) => set({ taskAttention: attention }),
 
   isProcessing: false,
-  setIsProcessing: (v) => set({ isProcessing: v }),
+  setIsProcessing: (v) => set((state) => v ? { isProcessing: true } : {
+    ...state.previewOrigin, previewOrigin: null, isProcessing: false,
+  }),
 
   config: {
     transcribeModel: "",

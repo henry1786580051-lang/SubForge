@@ -16,6 +16,7 @@ from app.api import (  # noqa: E402
     files,
     llm_logs,
     subtitle,
+    subtitle_review,
     subtitles,
     tasks,
     transcribe,
@@ -68,6 +69,7 @@ app.include_router(subtitle.router, prefix="/api/subtitle", tags=["subtitle"])
 app.include_router(config.router, prefix="/api/config", tags=["config"])
 app.include_router(files.router, prefix="/api/files", tags=["files"])
 app.include_router(subtitles.router, prefix="/api/subtitles", tags=["subtitles"])
+app.include_router(subtitle_review.router, prefix="/api/subtitles", tags=["subtitles"])
 app.include_router(llm_logs.router, prefix="/api/llm-logs", tags=["llm-logs"])
 app.include_router(websocket.router, prefix="/ws", tags=["websocket"])
 

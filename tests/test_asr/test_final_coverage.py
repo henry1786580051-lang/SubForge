@@ -560,3 +560,86 @@ def test_lexus_money_gap_requires_two_decodes_preserving_ish(monkeypatch):
     assert records[0]["status"] == "recovered"
     assert "retry" in records[0]
     assert "80-ish thousand dollar vehicle" in " ".join(s.text for s in repaired.segments)
+
+
+@pytest.mark.parametrize("case", ["weak_repeat", "confident", "different_word", "quiet"])
+def test_stretched_repeat_checks_speech_under_the_whole_word(monkeypatch, case):
+    from subforge.core.asr import whisperx_asr as wx
+
+    # The early part of the second "stop" contains the start of a real phrase.
+    data = words([("stop.", 456, 954), ("stop." if case != "different_word" else "wait", 1854, 4714)])
+    for seg in data.segments:
+        seg.words[0].timing_source = "forced_alignment"
+        seg.words[0].alignment_score = 0.85 if case == "confident" else 0.25
+    def detect(samples, rate, ranges, **kwargs):
+        return [(1950, 2530)] if (1.854, 4.714) in ranges and case != "quiet" else []
+
+    monkeypatch.setattr(wx, "_detect_speech_in_mlx_gaps", detect)
+    gaps = fc._audit(data, np.zeros(5000 * 16))
+    assert [(g.start, g.end) for g in gaps] == ([(1.854, 4.714)] if case == "weak_repeat" else [])
+
+
+@pytest.mark.parametrize("confirmation_agrees", [True, False])
+def test_weak_word_recovery_context_uses_surrounding_cues(monkeypatch, confirmation_agrees):
+    from subforge.core.asr import whisperx_asr as wx
+
+    fixture = json.loads(
+        (Path(__file__).parents[1] / "fixtures/asr/nikon_overlay_two_speakers.json").read_text()
+    )
+
+    # Shift the real Nikon word times to a short in-memory clip.
+    def load(key):
+        return words([(text, a - 410000, b - 410000) for text, a, b in fixture[key]])
+
+    data = load("before")
+    before = fc._words(data)
+    for seg in data.segments:
+        if seg.text.casefold() == "stop.":
+            seg.words[0].timing_source = "forced_alignment"
+            seg.words[0].alignment_score = 0.25
+
+    def speech(samples, rate, ranges, **kwargs):
+        return [
+            (max(round(a * 1000), 16562), min(round(b * 1000), 19138))
+            for a, b in ranges
+            if a < 19.138 and b > 16.562
+        ]
+
+    def decode(ctx, a, b, *args):
+        if (a, b) == (5454, 30764):
+            return load("context")
+        if (a, b) == (3454, 32764):
+            decoded = load("confirmation")
+            if not confirmation_agrees:
+                next(s for s in decoded if s.text == "seven").text = "six"
+            return decoded
+        # Further context provides no independent vote.
+        inconclusive = load("context")
+        inconclusive.coverage_issues = [{"reason": "context_disagreement"}]
+        return inconclusive
+
+    monkeypatch.setattr(wx, "_detect_speech_in_mlx_gaps", speech)
+    monkeypatch.setattr(fc, "_decode", decode)
+    monkeypatch.setattr(fc, "_save_evidence", lambda records: None)
+    data = fc.repair_final_coverage(data, "original.wav", None, lambda *args: None, None, Context())
+    if not confirmation_agrees:
+        assert fc._words(data) == before
+        assert data.coverage_issues
+        return
+    assert not data.coverage_issues
+    restored = [s for s in data if 16354 <= s.start_time < 19214]
+    assert [s.text for s in restored] == ["Up", "to", "seven", "stops."]
+    assert restored[0].start_time == 17021 and restored[-1].end_time == 17792
+    assert not any(s.text == "seven" and s.start_time < 16354 for s in data)
+
+
+def test_gap_consensus_preserves_recurring_name_in_splice():
+    from subforge.core.asr.final_coverage import _preserves_recurring_names
+
+    def words(text):
+        return [ASRDataSeg(word, i*100, (i+1)*100) for i,word in enumerate(text.split())]
+
+    original = ASRData(words("the Tuborg brewery, and Carlsberg and Tuborg are Danish beers."))
+    assert not _preserves_recurring_names(original, (1,3,words("two board brewery,")))
+    assert _preserves_recurring_names(original, (1,3,words("tuborg brewery,")))
+    assert _preserves_recurring_names(original, (0,1,words("at the")))

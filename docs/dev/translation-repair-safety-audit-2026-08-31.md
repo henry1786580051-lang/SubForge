@@ -156,7 +156,7 @@
 | The Sphere Failed. Why Are They Building More | 262 + 262 |
 | The £49BN Plan to Fix Europe's Most Divisive Airport | 303 + 304 |
 
-路径均位于 `/Users/guwenhan/Desktop/YouTube/<样本名>/三件套/`。
+路径均位于 `$HOME/Desktop/YouTube/<样本名>/三件套/`。
 
 本轮直接调用被审计的确定性辅助函数，不重跑识别或模型翻译，不模拟所有生产调用条件。对 fluency 辅助函数分别探测单人/多人参数，仅用于验证公共局部规则，不代表这些素材的实际说话人数。
 

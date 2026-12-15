@@ -29,6 +29,7 @@ VEHICLE_BRANDS = frozenset(
         "nissan",
         "porsche",
         "ram",
+        "rolls-royce",
         "subaru",
         "tesla",
         "toyota",
@@ -111,6 +112,21 @@ _NAMED_IDENTIFIER = re.compile(
     r"(?:\s+(?:Cabriolet|Coupe|Spyder))?\b(?![\w-])",
     re.I,
 )
+_MODEL_VARIANTS = {
+    "ford": {"ranger": {"raptor"}, "bronco": {"raptor"}, "f-150": {"raptor"}},
+}
+_PRESENTATION_ACTIVITY = re.compile(
+    r"\b(?:driv(?:e|ing|en)|test(?:ing)?|review(?:ing)?|liv(?:e|ing)|"
+    r"experienc(?:e|ing)|look(?:ing)?|waft(?:ing)?)\b", re.I,
+)
+_PRESENTATION_TIME = re.compile(
+    r"^(?:today|now|yesterday|recently|lately|"
+    r"(?:(?:for|over|during|in)\s+)?"
+    r"(?:(?:the|this|these|past|last|next|few|several|couple|of|a|an|about|around|almost|"
+    r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+)*"
+    r"(?:days?|weeks?|months?|years?|hours?|mornings?|afternoons?|evenings?|weekends?|time))$",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -142,7 +158,10 @@ def vehicle_names(text: str) -> list[VehicleName]:
             if model.isdigit() and 1900 <= int(model) <= 2100:
                 continue
             j += 1
-        elif re.fullmatch(r"[A-Z][A-Za-z-]{0,20}", model):
+        elif (
+            re.fullmatch(r"[A-Z][A-Za-z-]{0,20}", model)
+            or model.casefold() in _MODEL_VARIANTS.get(brand.casefold(), {})
+        ):
             j += 1
             if (
                 j < len(tokens)
@@ -154,6 +173,15 @@ def vehicle_names(text: str) -> list[VehicleName]:
                 continue
         else:
             continue
+        # A spoken model variant belongs to the core identifier, rather than
+        # being treated as an ordinary word after a complete model name.
+        if (
+            j < len(tokens)
+            and not re.search(r"[,;:.!?]$", matches[j - 1].group())
+            and tokens[j].casefold()
+            in _MODEL_VARIANTS.get(brand.casefold(), {}).get(model.casefold(), set())
+        ):
+            j += 1
         if j < len(tokens) and not re.search(r"[,;:.!?]$", matches[j - 1].group()):
             tail = _NAMED_IDENTIFIER.match(text, matches[j].start())
             if tail:
@@ -223,23 +251,48 @@ def splits_vehicle_name(left: str, right: str) -> bool:
     )
 
 
+def channel_greeting_seam(left: str, right: str) -> bool:
+    """Scoring exemption only. A timed first-person update can introduce any topic."""
+    if not re.fullmatch(
+        r"(?:(?:hey|hi|hello|good\s+(?:morning|evening|afternoon))\b[^.!?]{0,32}\s+)?"
+        r"welcome\s+(?:back\s+)?to\s+[^,;.!?]{1,60},", left, re.I,
+    ):
+        return False
+    match = re.match(r"^(?:where|and)\s+(.{1,70}?)\s+(?:i|we)(?:['’]ve|['’]m|['’]re|\s+have|\s+are|\s+am)\s+\w+", right, re.I)
+    return bool(match and _PRESENTATION_TIME.fullmatch(match.group(1).strip(" ,")))
+
+
 def introduction_seam(left: str, right: str) -> bool:
     """A greeting/channel introduction can close before a presentation clause."""
-    return bool(
+    if not (
         re.match(r"^(?:hey|hi|hello|welcome|good\s+(?:morning|afternoon|evening))\b", left, re.I)
         and (
             re.search(r"\bwelcome\s+(?:back\s+)?to\b", left, re.I)
             or re.search(r"\b(?:i['’]m|my name is|this is)\b", left, re.I)
         )
-        and re.search(r"[A-Za-z][,;:]$", left)
-        and re.match(
-            r"^(?:(?:where|and)\s+)?(?:this\s+week|today|this\s+morning|now|i['’]ve|we['’]ve|we['’]re|i['’]m|we\s+are)\b",
-            right,
-            re.I,
-        )
-        and re.search(r"\b(?:driv\w*|test\w*|review\w*|living|experienc\w*|look)\b", right, re.I)
-        and vehicle_names(right)
-    )
+        and len(left.split()) <= 24
+        and re.search(r"[A-Za-z][,;:.!?]?$", left)
+        and not re.search(r"\b(?:where|and|for|over|during|in|the|this|past|last|few|days?|weeks?)[,;:.!?]?$", left, re.I)
+        and not vehicle_names(left)
+    ):
+        return False
+    names = vehicle_names(right)
+    if not names:
+        return False
+    # Inspect only the lead-in to the first vehicle. A distant model mention
+    # in a later sentence cannot turn an ordinary relative clause into an intro.
+    lead = right[:names[0].start].strip()
+    if len(lead.split()) > 24 or re.search(r"[.!?;]", lead):
+        return False
+    lead = re.sub(r"^(?:(?:where|and)\b[,\s]*){1,2}", "", lead, flags=re.I)
+    subject = re.search(r"\b(?:i|we)(?:['’](?:ve|re|m|ll|d))?\b", lead, re.I)
+    if subject is None:
+        return False
+    temporal = lead[:subject.start()].strip(" ,")
+    if temporal and not _PRESENTATION_TIME.fullmatch(temporal):
+        return False
+    predicate = " ".join(lead[subject.end():].split()[:10])
+    return bool(_PRESENTATION_ACTIVITY.search(predicate))
 
 
 def vehicle_apposition(left: str, right: str) -> bool:

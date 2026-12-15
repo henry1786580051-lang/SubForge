@@ -2043,3 +2043,51 @@ def test_native_fallback_does_not_duplicate_misplaced_neighbor_phrase():
     }
     gap = _SpeechBackedGap(715, 723, 6, 0.75, True)
     assert _recover_aligned_gaps_from_native_words(aligned, native, [gap]) is aligned
+
+
+@pytest.mark.parametrize(
+    ("scores", "accepted"),
+    [([0.85] * 4, True), ([0.15] * 3 + [0.85], False), ([0.85, 0.02, 0.85, 0.85], False)],
+)
+def test_recovered_timing_commits_only_corroborated_word_edges(monkeypatch, scores, accepted):
+    import numpy as np
+
+    from subforge.core.asr import whisperx_asr as wx
+    from subforge.core.asr.asr_data import ASRDataSeg
+
+    data = [
+        ASRDataSeg(t, a, b, timestamp_granularity="word", language_code="en")
+        for t, a, b in [
+            ("up", 1000, 1100),
+            ("to", 1120, 1200),
+            ("seven", 1220, 1420),
+            ("stops", 1440, 1600),
+        ]
+    ]
+    samples = np.zeros(48000, dtype=np.float32)
+
+    def align(result, window, *args):
+        offset = (window.ctypes.data - samples.ctypes.data) // 64
+        return {
+            "word_segments": [
+                {
+                    "word": s.text,
+                    "start": (s.start_time - offset) / 1000,
+                    "end": ((1920 if i == 3 else s.end_time) - offset) / 1000,
+                    "score": scores[i],
+                }
+                for i, s in enumerate(data)
+            ]
+        }
+
+    monkeypatch.setattr(wx, "install_whisperx_runtime_stubs", lambda: None)
+    monkeypatch.setitem(sys.modules, "whisperx.alignment", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "whisperx", SimpleNamespace(alignment=sys.modules["whisperx.alignment"])
+    )
+    engine = SimpleNamespace(uses_mlx=True, _align_result=align)
+    changed = WhisperXASR.refine_recovered_word_times(
+        engine, data, samples, (0, 2600), lambda *_: None
+    )
+    assert bool(changed) == accepted
+    assert data[-1].end_time == data[-1].words[0].end_time == (1920 if accepted else 1600)

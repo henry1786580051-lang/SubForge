@@ -1135,10 +1135,15 @@ def inspect_preserved_tokens(  # noqa: C901
             "eleven": 11,
             "twelve": 12,
         }
+        # A retained GR-FOUR badge can be followed by a noun ("GR-FOUR system").
+        # Its name supplies no count; keep checking any separately spoken "four".
+        count_source = original
+        if re.search(r"(?<![A-Za-z0-9-])GR-FOUR(?![A-Za-z0-9-])", translated):
+            count_source = re.sub(r"(?<![\w-])GR-FOUR(?![\w-])", " ", original, flags=re.I)
         for number_word, value in spoken_numbers.items():
             if not re.search(
                 rf"\b{number_word}\s+(?!(?:and|or)\b)[A-Za-z]",
-                original,
+                count_source,
                 re.IGNORECASE,
             ):
                 continue

@@ -6,6 +6,10 @@ describe("download status", () => {
   it("shows bytes, speed and a rounded download estimate", () => {
     expect(downloadLabel({ download: data, message: "" })).toBe("1.0 MB / 10.0 MB · 1.0 MB/s · 预计下载还需约 2 分钟");
   });
+  it("keeps decimal model size consistent with the download card", () => {
+    const progress = { ...data, downloaded_bytes: 2170427694, total_bytes: 4340855388 };
+    expect(downloadLabel({ download: progress, message: "" }, true)).toContain("2.17 GB / 4.34 GB");
+  });
   it("does not show a stale ETA while stalled", () => {
     expect(downloadLabel({ download: { ...data, phase: "waiting" }, message: "" })).toBe("1.0 MB / 10.0 MB · 等待网络响应…");
   });

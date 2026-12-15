@@ -17,7 +17,7 @@ def configure_native_language() -> None:
     if sys.platform != "darwin":
         return
     # PyObjC exposes Foundation symbols lazily through runtime metadata.
-    from Foundation import NSArgumentDomain, NSUserDefaults  # pyright: ignore
+    from Foundation import NSArgumentDomain, NSUserDefaults
 
     defaults = NSUserDefaults.standardUserDefaults()
     arguments = dict(defaults.volatileDomainForName_(NSArgumentDomain) or {})
@@ -34,7 +34,7 @@ def file_filters(kind: str) -> list[tuple[str, tuple[str, ...]]]:
 
 
 def _main_thread_call(callback: Callable[[], Any]) -> Any:
-    from Foundation import NSThread  # pyright: ignore[reportAttributeAccessIssue]
+    from Foundation import NSThread
     from PyObjCTools import AppHelper
 
     if NSThread.isMainThread():

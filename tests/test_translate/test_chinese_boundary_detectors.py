@@ -814,6 +814,8 @@ def test_subject_nominal_completion_detector_and_adapter_preserve_legacy_contrac
         ("如今", "如今项目已经完工", "possible duplicated boundary phrase"),
         ("这并不", "像以前一样", "negated comparison is split from its complement"),
         ("我们为了", "提高效率", "possible function-word split"),
+        ("过去", "几天我一直在试驾", "unfinished Chinese grammatical structure"),
+        ("开过去", "几天后回来", None),
         ("团队正在", "推进项目", "unfinished Chinese grammatical structure"),
         ("两者的实际使用空间都远远", "更小", "unfinished Chinese grammatical structure"),
         ("在这种情况下 当", "项目开始运行", "unfinished Chinese grammatical structure"),

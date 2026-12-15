@@ -35,6 +35,12 @@ export const SOURCE_LANGUAGES = [
   ["es", "西班牙语"],
   ["pt", "葡萄牙语"],
   ["ru", "俄语"],
+  ["ar", "阿拉伯语"],
+  ["el", "希腊语"],
+  ["it", "意大利语"],
+  ["nl", "荷兰语"],
+  ["pl", "波兰语"],
+  ["vi", "越南语"],
 ] as const;
 
 export const TARGET_LANGUAGES = [
@@ -57,6 +63,12 @@ export const TRANSLATORS = [
 ] as const;
 
 export const ASR_ENGINES = [
+  {
+    id: "transcribe2",
+    name: "Transcribe 2",
+    desc: "原声逐字识别 · Apple Silicon",
+    icon: "solar:microphone-linear",
+  },
   {
     id: "whisperx",
     name: "WhisperX",

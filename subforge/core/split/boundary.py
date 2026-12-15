@@ -32,8 +32,13 @@ from subforge.core.split.boundary_registry import (
     record_boundary_score,
 )
 from subforge.core.split.structural import structural_dependency
-from subforge.core.split.syntax_units import descriptive_clause_seam, is_atomic_seam
+from subforge.core.split.syntax_units import (
+    descriptive_clause_seam,
+    is_atomic_seam,
+    speech_unit_at_seam,
+)
 from subforge.core.split.vehicle_names import (
+    channel_greeting_seam,
     introduction_seam,
     splits_vehicle_name,
     vehicle_apposition,
@@ -1814,6 +1819,11 @@ def assess_english_boundary(left: str, right: str) -> BoundaryAssessment:
         return BoundaryAssessment(0, ())
     if (
         descriptive_clause_seam(features.left, features.right)
+        or channel_greeting_seam(features.left, features.right)
+        or (
+            re.search(r"\b(?:might|may|could|would) have (?:even )?been (?:19|20)\d\d$", features.left, re.I)
+            and re.match(r"^when (?:they|we|he|she|it|the)\b", features.right, re.I)
+        )
         or introduction_seam(features.left, features.right)
         or vehicle_apposition(features.left, features.right)
     ):
@@ -2230,6 +2240,11 @@ def _split_internal_terminal_clauses(
             continue
         suffix_text = _join_words(segment.words[boundary:])
         following = segments[segment_index + 1]
+        if speech_unit_at_seam(suffix_text, following.text):
+            # The unit planner handles both neighboring seams as one window,
+            # including speaker, language and word-time evidence checks.
+            result.append(segment)
+            continue
         if not re.match(r"^(?:if|when|unless)\b", suffix_text, re.I) and not assess_english_boundary(suffix_text, following.text).unstable:
             result.append(segment)
             continue
@@ -2242,6 +2257,22 @@ def _split_internal_terminal_clauses(
 def _is_hard_boundary(left: ASRDataSeg, right: ASRDataSeg) -> bool:
     from subforge.core.split.temporal_attachment import is_temporal_clause_boundary
 
+    if speech_unit_at_seam(left.text, right.text):
+        words = [*left.words, *right.words]
+        languages = {c.language_code for c in (left, right) if c.language_code}
+        languages.update(w.language_code for w in words if w.language_code)
+        if (
+            not left.words
+            or not right.words
+            or len(languages) > 1
+            or any(w.timing_source == "estimated" or w.end_time <= w.start_time for w in words)
+            or any(
+                not 0 <= b.start_time - a.end_time <= MAX_RELOCATABLE_GAP_MS
+                for a, b in zip(words, words[1:])
+            )
+            or any(_tokens(_join_words(c.words)) != _tokens(c.text) for c in (left, right))
+        ):
+            return True
     if structural_dependency(left.text, right.text):
         speakers = {w.speaker_id for c in (left, right) for w in c.words if w.speaker_id}
         speakers.update(c.speaker_id for c in (left, right) if c.speaker_id)
@@ -2286,13 +2317,13 @@ def _is_hard_boundary(left: ASRDataSeg, right: ASRDataSeg) -> bool:
         ):
             return True
     gap = right.start_time - left.end_time
-    if (
-        gap <= MAX_TRAILING_ADVERB_DIARIZATION_GLITCH_GAP_MS
-        and "sentence-final temporal adverb separated from its clause"
-        in assess_english_boundary(left.text, right.text).reasons
-    ):
+    if gap <= MAX_RELOCATABLE_GAP_MS:
         return False
-    return gap > MAX_RELOCATABLE_GAP_MS
+    if gap > MAX_TRAILING_ADVERB_DIARIZATION_GLITCH_GAP_MS:
+        return True
+    return "sentence-final temporal adverb separated from its clause" not in (
+        assess_english_boundary(left.text, right.text).reasons
+    )
 
 
 def _redistribute_cross_speaker_completion(
@@ -2913,6 +2944,17 @@ def normalize_boundaries(
             for position in [*positions, len(words)]:
                 rebuilt.append(_make_cue(words[previous_position:position], fallback_speaker))
                 previous_position = position
+            # The DP scores prefixes of the entire region. Check actual display
+            # neighbors, including the two outside edges, before committing.
+            before = result[max(0, cue_start - 1) : cue_end + 2]
+            after = [*result[max(0, cue_start - 1) : cue_start], *rebuilt,
+                     *result[cue_end + 1 : cue_end + 2]]
+            if any(
+                (is_atomic_seam(a.text, b.text) or splits_vehicle_name(a.text, b.text))
+                and not (is_atomic_seam(x.text, y.text) or splits_vehicle_name(x.text, y.text))
+                for a, b, x, y in zip(after, after[1:], before, before[1:])
+            ):
+                continue
             result[cue_start : cue_end + 1] = rebuilt
             changed = True
             logger.info(

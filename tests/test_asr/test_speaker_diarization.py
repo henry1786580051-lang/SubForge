@@ -704,3 +704,26 @@ def test_cached_diarization_turns_restore_overlap_regions():
         SpeakerTurn(320, 410, "Speaker 2"),
     ]
     assert turns.execution_device == "mps"
+
+
+def test_unverified_stretched_edges_during_overlap_are_reported():
+    from types import SimpleNamespace
+    from subforge.core.asr.asr_data import ASRData, ASRDataSeg
+    from subforge.core.asr.speaker_diarization import SpeakerTurn, SpeakerTurns, review_isolated_speaker_timing
+    from subforge.core.asr.speech_gap_repair import coverage_issue_message
+
+    data = ASRData([
+        ASRDataSeg(t, a, b, timestamp_granularity="word")
+        for t, a, b in [("before", 0, 400), ("I", 1600, 2400), ("know", 2410, 2550),
+                        ("why", 2570, 5200), ("after", 6500, 6600)]
+    ])
+    for s in data:
+        s.words[0].alignment_score = 0.5
+    turns = SpeakerTurns([SpeakerTurn(2150, 2700, "A"), SpeakerTurn(2700, 3100, "B")],
+                         overlap_regions=[(2650, 2710)])
+    context = SimpleNamespace(audio_path="test.wav", samples=lambda: [])
+    verifier = SimpleNamespace(refine_recovered_word_times=lambda *args, **kwargs: False)
+    review_isolated_speaker_timing(data, turns, context, None, lambda *args: verifier, lambda *args: None)
+    assert data.coverage_issues == [{"start": 1.6, "end": 5.2, "reason": "uncertain_speaker_timing"}]
+    assert "Speaker timing needs review" in coverage_issue_message(data.coverage_issues)
+    assert not data.recovered_speech_ranges

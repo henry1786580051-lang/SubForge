@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import io
 import json
 import re
@@ -110,8 +111,9 @@ def _prepare_shard(
     limit: int,
 ) -> tuple[list[PreparedRecording], list[dict[str, Any]]]:
     try:
-        import pyarrow.parquet as parquet
         import soundfile as sf
+
+        parquet = importlib.import_module("pyarrow.parquet")
     except ImportError as exc:
         raise RuntimeError(
             "Benchmark preparation requires pyarrow and soundfile. "

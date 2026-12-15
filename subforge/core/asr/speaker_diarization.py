@@ -562,6 +562,8 @@ def acoustically_verify_speakers(
     model: str = DEFAULT_DIARIZATION_MODEL,
     token: str = "",
     model_dir: str | Path | None = None,
+    review_dialogue: bool = False,
+    dialogue_stereo: tuple[str, dict] | None = None,
 ) -> ASRData:
     """Verify risky semantic corrections with independent speaker embeddings.
 
@@ -591,6 +593,8 @@ def acoustically_verify_speakers(
                 device=device,
                 model_dir=str(model_dir) if model_dir else None,
                 overlap_regions=getattr(turns, "overlap_regions", ()),
+                dialogue_turns=getattr(turns, "regular_turns", ()) if review_dialogue else None,
+                dialogue_stereo=dialogue_stereo,
             )
         logger.info(
             "Acoustic speaker verification accepted %d/%d proposals "
@@ -654,7 +658,7 @@ def assign_speakers(
         labels.append(best_label)
 
     for segment, label in zip(asr_data.segments, labels):
-        segment.speaker_id = label
+        segment.set_speaker_id(label)
     if not smooth:
         return asr_data
     return smooth_speaker_assignments(
@@ -1138,7 +1142,69 @@ def smooth_speaker_assignments(
         )
 
     for segment, label in zip(segments, labels):
-        segment.speaker_id = label
-        for word in segment.words:
-            word.speaker_id = label
+        segment.set_speaker_id(label)
     return asr_data
+
+
+def review_isolated_speaker_timing(data, turns, context, config, factory, callback):
+    """Check isolated phrases whose forced timing extends beyond speaker activity."""
+    if not data.is_word_timestamp() or context is None:
+        return
+    segments = data.segments
+    engine = None
+    for i in range(1, len(segments) - 2):
+        if segments[i].start_time - segments[i - 1].end_time < 900:
+            continue
+        j = i + 1
+        while j < len(segments) and segments[j].start_time - segments[j - 1].end_time < 360:
+            j += 1
+        if j == len(segments) or segments[j].start_time - segments[j - 1].end_time < 900:
+            continue
+        words = segments[i:j]
+        if not 2 <= len(words) <= 12 or words[-1].end_time - words[0].start_time > 4500:
+            continue
+        if not all(len(s.words) == 1 and s.words[0].alignment_score is not None for s in words):
+            continue
+        # Use the interior tokens to locate the speaking turn, independently of
+        # the two suspect outer edges. Merge adjacent turns during overlap.
+        a, b = words[0].end_time, words[-1].start_time
+        nearby = [
+            t for t in turns if t.start_ms < words[-1].end_time and t.end_ms > words[0].start_time
+        ]
+        active = [t for t in nearby if t.start_ms <= b and t.end_ms >= a]
+        if not active:
+            continue
+        lo, hi = active[0].start_ms, active[-1].end_ms
+        for t in reversed(nearby):
+            if lo - 100 <= t.end_ms <= lo:
+                lo = t.start_ms
+        for t in nearby:
+            if hi <= t.start_ms <= hi + 100:
+                hi = t.end_ms
+        if words[0].start_time >= lo - 400 and words[-1].end_time <= hi + 400:
+            continue
+        try:
+            if engine is None:
+                engine = factory(context.audio_path, config)
+            bounds = (segments[i - 1].end_time, segments[j].start_time)
+            if engine.refine_recovered_word_times(
+                words, context.samples(), bounds, callback, activity=(lo, hi)
+            ):
+                data.recovered_speech_ranges.append((words[0].start_time, words[-1].end_time))
+            elif (
+                max(lo - words[0].start_time, words[-1].end_time - hi) > 800
+                and len({t.speaker_id for t in nearby}) > 1
+                and any(a < hi and b > lo for a, b in getattr(turns, "overlap_regions", ()))
+            ):
+                data.coverage_issues.append(
+                    {
+                        "start": words[0].start_time / 1000,
+                        "end": words[-1].end_time / 1000,
+                        "reason": "uncertain_speaker_timing",
+                    }
+                )
+        except Exception:
+            cancel = getattr(config, "cancel_event", None)
+            if cancel is not None and cancel.is_set():
+                raise
+            logger.warning("Speaker timing verification unavailable", exc_info=True)

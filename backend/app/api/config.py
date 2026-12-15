@@ -196,6 +196,8 @@ def _stored_secret_value(stored: dict, key: str) -> str:
 def _effective_config(stored: dict, *, preserve_secret_references: bool = False) -> dict:
     """Apply platform constraints to persisted settings without rewriting them."""
     config = coerce_flat_settings(stored, defaults=_DEFAULTS)
+    if config.get("transcribe_model") == "transcribe2" and not _IS_APPLE_SILICON:
+        config["transcribe_model"] = "whisperx" if _WHISPERX_SUPPORTED else "whisper_cpp"
     if not _WHISPERX_SUPPORTED and config.get("transcribe_model") == "whisperx":
         config["transcribe_model"] = "whisper_cpp"
     if "whisperx_alignment_strategy" not in stored:
@@ -326,7 +328,7 @@ _INTEGER_RANGES = {
 }
 
 _CHOICES = {
-    "transcribe_model": {"whisperx", "whisper_cpp", "faster_whisper", "whisper_api"},
+    "transcribe_model": {"transcribe2", "whisperx", "whisper_cpp", "faster_whisper", "whisper_api"},
     "translator": {"llm", "bing", "google", "deeplx"},
     "target_language": {
         "chinese",
@@ -430,6 +432,8 @@ async def update_config(update: ConfigUpdate):
             detail="LLM providers must be changed through the provider switch endpoint",
         )
     value = _validate_config_update(update.key, update.value)
+    if update.key == "transcribe_model" and value == "transcribe2" and not _IS_APPLE_SILICON:
+        raise HTTPException(status_code=400, detail="Transcribe 2 需要 Apple Silicon Mac。")
     if update.key == "transcribe_model" and value == "whisperx" and not _WHISPERX_SUPPORTED:
         raise HTTPException(
             status_code=400,
@@ -534,7 +538,7 @@ async def switch_llm_provider(update: LlmProviderSwitch):
 @router.get("/test-llm")
 async def test_llm_connection():
     """Test LLM connection with current config."""
-    from subforge.core.llm import close_client, create_client
+    from subforge.core.llm import close_client, create_client, probe_llm_connection
     from subforge.core.llm.client import normalize_base_url
 
     try:
@@ -553,13 +557,7 @@ async def test_llm_connection():
     client = None
     try:
         client = create_client(base_url=base_url, api_key=api_key, timeout=15.0)
-        await asyncio.to_thread(
-            client.chat.completions.create,
-            model=model,
-            messages=[{"role": "user", "content": "Reply with OK."}],
-            temperature=0,
-            max_tokens=16,
-        )
+        await asyncio.to_thread(probe_llm_connection, client, model)
         return {"ok": True, "model": model}
     except Exception as exc:
         status_code = getattr(exc, "status_code", None)

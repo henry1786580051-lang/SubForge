@@ -1,5 +1,46 @@
 # Changelog
 
+## v1.4.0 - 2026-12-15
+
+[中文发布说明](.github/release-notes/v1.4.0.md) · [Compare with v1.3.9](https://github.com/henry1786580051-lang/SubForge/compare/v1.3.9...v1.4.0)
+
+### Transcription and original audio review
+
+- Add Cohere Transcribe 2 on Apple Silicon through MLX. The model library downloads and verifies the model files, tracks download progress and shows which engine can run. Transcribe 2 and Whisper each work independently.
+- Use Transcribe 2 native word timings. Keep MLX Whisper native timings when optional English alignment is unavailable. Verify alignment downloads before marking a model ready, including retries after damaged downloads.
+- Recheck low-confidence English words and short interjections with bounded audio windows, including cases without a timestamp gap. Preserve recognized words at the end of the recording when there is no room for a separate timestamp, and flag the uncertain timing.
+- Review quantities and units against the audio. Distinguish laughter and repeated vehicle chimes from speech omissions. Retain ambiguous regions for review, including speech mixed with laughter.
+- Improve two-speaker handovers for both video and audio-only inputs. Use the separate speaker model and fresh acoustic evidence to assign recovered words to a speaker.
+
+### Segmentation and translation
+
+- Preserve word timings, model names and decimals through a second segmentation pass. Keep time expressions, quantities, short actions and descriptions such as “one and a half stops better noise reduction” intact when source timing allows it. Flag unresolved boundaries when evidence is missing.
+- Separate greetings, time expressions and vehicle introductions. Keep complete model variants together and protect speaker changes and long pauses.
+- Reuse a translation only when its relevant context matches. Use nearby dialogue to interpret short responses and reduce repetition across adjacent Chinese cues, including superlatives completed by a relative clause.
+- Add context-selected English-to-Simplified-Chinese glossaries for photography and automotive reviews. Distinguish camera menu names and post-processing vocabulary, formal vehicle terms and conversational driving expressions.
+- Use the same OpenAI compatibility logic for connection checks and translation. Check for visible output and respect provider-specific token budgets and reasoning settings.
+- In Chinese punctuation formatting, replace an internal pause or punctuation cluster with two ASCII spaces and remove line-final punctuation. Preserve decimal points, identifiers and paired quotation marks. Apply the same setting to previews, recovered translations and local repairs.
+
+### Subtitle review and editing
+
+- Add a review queue with nearby cues, playback, issue priority and optional local translation repair. Check structure and fidelity before applying edits to the current document. Keep model settings separate from subtitle review.
+- Add bilingual search, scoped replacement, cue and time jumps, continuous multiline editing, redo and resizable columns. Improve macOS document commands, appearance, keyboard navigation and dark mode.
+- Skip unused missing-translation checks for untranslated documents and avoid repeated linear lookups when building the review queue.
+
+### Saving, recovery and compatibility
+
+- Detach task previews from the previous document. Restore the original document on cancellation, failed recovery or unreadable results. Automatically number conflicting output and recovery names, including simultaneous writes.
+- Associate word timing and hidden speaker labels with a specific document revision. Preserve evidence for unchanged source lines during translation edits and Save As. Older files without trustworthy metadata may need matching audio for alignment.
+- Preserve overlapping ASS events, styles, layers, positions, comments and encoding during supported edits. Request a separate export when an effect cannot be rewritten safely. Reject unrepresentable blank lines in SRT and VTT before writing.
+- Preserve music cues and read repeated bilingual speaker labels correctly. Allow a missing translation to be filled without applying the length limit for edits to an existing translation.
+- Isolate test caches from the developer workspace. Improve desktop type checking and packaged runtime checks.
+
+### Verification and distribution
+
+- 3,927 Python tests and 144 frontend tests passed locally. The 35 external integration cases were excluded. Ruff, Pyright, TypeScript, ESLint, production frontend and documentation builds passed.
+- The Sienna and Rivian full-track regressions matched their word, speaker and timing baselines. All 43 marked speaker changes in the Sienna sample were separated. These checks describe the test material only.
+- Distribute a macOS Apple Silicon DMG, a Windows x64 installer and SHA-256 checksums. The macOS app uses an ad-hoc signature and has no Apple notarization. Speech, alignment and speaker model weights require separate downloads.
+
 ## v1.3.9 - 2026-10-29
 
 ### Opening presentations and complete vehicle identifiers

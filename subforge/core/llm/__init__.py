@@ -16,6 +16,7 @@ from .client import (
     is_nemotron_3_ultra_model,
     is_qwen_38_model,
     prefers_native_reasoning,
+    probe_llm_connection,
 )
 from .response import (
     get_response_history_message,
@@ -43,6 +44,7 @@ __all__ = [
     "is_nemotron_3_ultra_model",
     "is_qwen_38_model",
     "prefers_native_reasoning",
+    "probe_llm_connection",
     "check_llm_connection",
     "get_available_models",
     "check_whisper_connection",

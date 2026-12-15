@@ -2,9 +2,9 @@
 
 import difflib
 import json
-import os
 import re
 import threading
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
@@ -26,13 +26,19 @@ from subforge.core.llm import (
 from subforge.core.llm.client import LLMRequestCancelled
 from subforge.core.prompts import get_prompt
 from subforge.core.split.boundary import assess_english_boundary
+from subforge.core.split.syntax_units import superlative_relative_clause
 from subforge.core.translate.base import (
     BaseTranslator,
     PartialTranslationError,
     SubtitleProcessData,
     logger,
 )
-from subforge.core.translate.context import TranslationContext, is_unsafe_global_term_source
+from subforge.core.translate.context import (
+    TranslationContext,
+    is_unsafe_global_term_source,
+    translation_provider_endpoint,
+)
+from subforge.core.translate.glossaries import GlossaryDomain, select_glossary
 from subforge.core.translate.guidance import (
     repair_mode_guidance,
     target_language_style_rules,
@@ -72,6 +78,10 @@ from subforge.core.translate.quality import (
 from subforge.core.translate.quality.chinese_boundary_detectors.discourse_bridge import (
     split_stranded_scope_adverb,
 )
+from subforge.core.translate.quality.chinese_boundary_detectors.source_units import (
+    negated_exception,
+    repeats_source_experience,
+)
 from subforge.core.translate.quality.closed_boundary import (
     is_closed_soft_boundary,
     is_complete_source_frame,
@@ -85,7 +95,7 @@ from subforge.core.translate.quality.preservation import (
 )
 from subforge.core.translate.quality.verdict_cache import PositiveVerdictCache
 from subforge.core.translate.types import TargetLanguage
-from subforge.core.utils.cache import generate_cache_key
+from subforge.core.utils.cache import generate_cache_key, is_cache_enabled
 from subforge.core.utils.text_utils import count_reading_units
 
 
@@ -131,6 +141,7 @@ class LLMTranslator(BaseTranslator):
         cache_namespace: str = "",
         collect_canonical_evidence_telemetry: bool = False,
         max_word_count_cjk: int | None = None,
+        glossary_domain: GlossaryDomain = "auto",
     ):
         super().__init__(
             thread_num=thread_num,
@@ -141,6 +152,8 @@ class LLMTranslator(BaseTranslator):
             cache_namespace=cache_namespace,
         )
 
+        self.glossary_domain: GlossaryDomain = glossary_domain
+        self._glossary = None
         self.model = model
         self.custom_prompt = custom_prompt
         self.max_word_count_cjk = max(1, int(max_word_count_cjk)) if max_word_count_cjk else None
@@ -152,6 +165,7 @@ class LLMTranslator(BaseTranslator):
         self.translation_context = translation_context or TranslationContext(
             custom_prompt=custom_prompt
         )
+        self._document_cache_fingerprint = ""
         self._all_source_by_index: Dict[int, str] = {}
         self._all_speaker_by_index: Dict[int, str] = {}
         self._all_language_by_index: Dict[int, str] = {}
@@ -163,6 +177,7 @@ class LLMTranslator(BaseTranslator):
         self._canonical_evidence_summary = CanonicalEvidenceSummary()
         self._fatal_provider_error = threading.Event()
         self._fatal_provider_message = ""
+        self._incomplete_audit_indices: set[int] = set()
         self._pending_alignment_repair_keys: set[int] = set()
         self._pending_alignment_repair_lock = threading.Lock()
         self._reasoning_metrics_lock = threading.Lock()
@@ -287,8 +302,13 @@ class LLMTranslator(BaseTranslator):
         self._shadow_repair_context = threading.local()
         self._canonical_evidence_summary = CanonicalEvidenceSummary()
         with self._pending_alignment_repair_lock:
+            self._incomplete_audit_indices.clear()
             self._pending_alignment_repair_keys.clear()
         self._all_source_by_index = {i: seg.text for i, seg in enumerate(subtitle_data.segments, 1)}
+        self.prepare_domain_glossary(
+            seg.text for seg in subtitle_data.segments
+            if getattr(seg, "language_code", "") in {"", "en", "mixed"}
+        )
         if self._collect_canonical_evidence_telemetry:
             self._canonical_evidence_summary = collect_canonical_evidence(
                 self.translation_context.terminology,
@@ -322,6 +342,8 @@ class LLMTranslator(BaseTranslator):
                 continue
             alias = speaker_aliases.setdefault(raw_speaker, f"S{len(speaker_aliases) + 1}")
             self._all_speaker_by_index[index] = alias
+        if self.use_cache and is_cache_enabled():
+            self._document_cache_fingerprint = self._document_evidence_digest()
         try:
             result = super().translate_subtitle(subtitle_data)
             self.readability_issues = []
@@ -339,6 +361,7 @@ class LLMTranslator(BaseTranslator):
             return result
         finally:
             self._log_reasoning_metrics()
+            self._document_cache_fingerprint = ""
             self._all_source_by_index = {}
             self._all_speaker_by_index = {}
             self._all_language_by_index = {}
@@ -505,6 +528,16 @@ class LLMTranslator(BaseTranslator):
         diagnostic = self._target_boundary_diagnostic(index, left, right)
         return diagnostic.message if diagnostic is not None else ""
 
+    def _source_pair_has_single_turn(self, left: int, right: int) -> bool:
+        """Source ownership evidence must belong to adjacent, compatible turns."""
+        return right == left + 1 and not any(
+            values.get(left) and values.get(right) and values[left] != values[right]
+            for values in (
+                getattr(self, "_all_speaker_by_index", {}),
+                getattr(self, "_all_language_by_index", {}),
+            )
+        )
+
     @staticmethod
     def _source_ends_with_parallel_plural_attributes(source: str) -> bool:
         return bool(
@@ -527,7 +560,11 @@ class LLMTranslator(BaseTranslator):
         )
 
         sources = getattr(self, "_all_source_by_index", {})
-        unit_match = detect_source_unit_boundary(sources.get(index, ""), sources.get(index + 1, ""), left, right)
+        unit_match = (
+            detect_source_unit_boundary(sources.get(index, ""), sources.get(index + 1, ""), left, right)
+            if self._source_pair_has_single_turn(index, index + 1)
+            else None
+        )
         message = (unit_match.message if unit_match else "") or self._long_gap_chinese_boundary_signal(
             index,
             left,
@@ -564,6 +601,21 @@ class LLMTranslator(BaseTranslator):
             evidence=(("left", left), ("right", right)),
         )
 
+    def _batch_translation_inputs(
+        self, subtitle_chunk: List[SubtitleProcessData]
+    ) -> tuple[str, Dict[str, str]]:
+        subtitle_dict = {
+            str(data.index): self._source_for_translation(data.original_text)
+            for data in subtitle_chunk
+        }
+
+        prompt = get_prompt(
+            self._batch_translation_prompt_name(reflect=self.is_reflect),
+            target_language=self.target_language.value,
+            custom_prompt=self.custom_prompt + self._readability_requirements(),
+        )
+        return prompt, subtitle_dict
+
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
@@ -572,18 +624,7 @@ class LLMTranslator(BaseTranslator):
             raise RuntimeError(self._fatal_provider_message or "LLM provider request rejected")
         logger.debug(f"[+]正在翻译字幕: {subtitle_chunk[0].index} - {subtitle_chunk[-1].index}")
 
-        # 转换为字典格式用于API调用
-        subtitle_dict = {
-            str(data.index): self._source_for_translation(data.original_text)
-            for data in subtitle_chunk
-        }
-
-        # 获取提示词
-        prompt = get_prompt(
-            self._batch_translation_prompt_name(reflect=self.is_reflect),
-            target_language=self.target_language.value,
-            custom_prompt=self.custom_prompt + self._readability_requirements(),
-        )
+        prompt, subtitle_dict = self._batch_translation_inputs(subtitle_chunk)
 
         try:
             # 使用agent loop进行翻译，自动验证和修正
@@ -883,6 +924,8 @@ class LLMTranslator(BaseTranslator):
             )
             return candidate
         except Exception as error:
+            with self._pending_alignment_repair_lock:
+                self._incomplete_audit_indices.update(int(k) for k in subtitle_dict if k.isdigit())
             self._queue_alignment_repairs(misaligned_keys)
             logger.warning("Translation alignment audit was ignored: %s", error)
             return translated_dict
@@ -898,7 +941,7 @@ class LLMTranslator(BaseTranslator):
         """Keep unresolved alignment shifts out of reusable translation caches."""
         chunk_indices = {item.index for item in translated_list}
         with self._pending_alignment_repair_lock:
-            pending = chunk_indices & self._pending_alignment_repair_keys
+            pending = chunk_indices & (self._pending_alignment_repair_keys | self._incomplete_audit_indices)
         if pending:
             logger.warning(
                 "Deferring provisional translation chunk with pending alignment repairs: %s",
@@ -1320,6 +1363,7 @@ Compare every source with the translation under the SAME key. Read the ordered i
                 "units, and high-confidence ASR corrections. Never flag or rewrite an item "
                 f"merely to add details from it:\n{context_text}"
             )
+        system_prompt += self._glossary_guidance(item["source"] for item in items.values())
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)},
@@ -1414,6 +1458,8 @@ Translate ONLY current_source. Use previous_source and next_source solely to res
             "current_source": source,
             "next_source": next_source,
         }
+        if reading := self._dialogue_reading(source_key, source):
+            payload["read_only_dialogue_context"] = reading
         if repair_hint:
             payload["confirmed_repair_requirement"] = repair_hint
         if role_hint:
@@ -1608,7 +1654,16 @@ Translate ONLY current_source. Use previous_source and next_source solely to res
         )
 
     def _context_asr_variant(self, source: str) -> Dict[str, str]:
-        """Apply only context terms explicitly labelled as probable ASR corrections."""
+        """Resolve curated, domain-scoped aliases before inferred document terminology."""
+        if self._glossary and (correction := self._glossary.model_correction(source)):
+            heard, canonical, normalized = correction
+            return {
+                "kind": "context_confirmed_asr_variant",
+                "heard": heard,
+                "canonical": canonical,
+                "normalized_source": normalized,
+                "instruction": f"Use the confirmed manufacturer spelling {canonical}.",
+            }
         for raw_line in self.translation_context.terminology.splitlines():
             mapping = self._parse_context_asr_mapping(raw_line)
             if not mapping:
@@ -1923,7 +1978,7 @@ Translate ONLY current_source. Use previous_source and next_source solely to res
         if re.search(r"\bGrimina\s+GR\s+Corolla\b", source, re.IGNORECASE):
             normalized = re.sub(
                 r"\bGrimina\s+GR\s+Corolla\b",
-                "GRMN GR Corolla",
+                "GRMN Corolla",
                 source,
                 count=1,
                 flags=re.IGNORECASE,
@@ -1931,9 +1986,9 @@ Translate ONLY current_source. Use previous_source and next_source solely to res
             return {
                 "kind": "known_model_acronym_asr_variant",
                 "heard": "Grimina GR Corolla",
-                "canonical": "GRMN GR Corolla",
+                "canonical": "GRMN Corolla",
                 "instruction": (
-                    "The Toyota track-focused model is GRMN GR Corolla; 'Grimina' is the "
+                    "The Toyota track-focused model is GRMN Corolla; 'Grimina' is the "
                     "spoken acronym rendered phonetically by ASR."
                 ),
                 "normalized_source": normalized,
@@ -1941,8 +1996,8 @@ Translate ONLY current_source. Use previous_source and next_source solely to res
         known_automotive_variants = (
             (
                 r"\bLexus\s+LMXX\s+Grimina\b",
-                "Lexus LBX Morizo RR",
-                "The same-engine Lexus model is LBX Morizo RR; the heard phrase is a "
+                "Lexus LBX MORIZO RR",
+                "The same-engine Lexus model is LBX MORIZO RR; the heard phrase is a "
                 "multi-token phonetic ASR error.",
             ),
             (
@@ -2475,6 +2530,7 @@ Translate ONLY current_source. Use previous_source and next_source solely to res
         """Remove context-borrowed clauses without losing valid disambiguation."""
         system_prompt = f"""Edit candidate_translation into an exact translation of current_source in {self.target_language.value}.
 Delete every fact, action, object, name, number, or clause that current_source does not support. Keep correct contextual word-sense and reference choices already present in the candidate. Do not add replacement meaning. A fragment may remain a natural fragment. Return only the cleaned translation with no JSON, labels, reasoning, markdown, or notes."""
+        system_prompt += self._glossary_guidance([source])
         response = call_llm(
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -2529,8 +2585,9 @@ Delete every fact, action, object, name, number, or clause that current_source d
         self._fatal_provider_message = f"{prefix}: {detail}"
         self._fatal_provider_error.set()
 
-    def _agent_loop(self, system_prompt: str, subtitle_dict: Dict[str, str]) -> Dict[str, Any]:
-        """Agent loop翻译字幕块"""
+    def _batch_translation_messages(
+        self, system_prompt: str, subtitle_dict: Dict[str, str]
+    ) -> List[Dict[str, str]]:
         references = {k: self._physical_motion_reference(k, v) for k, v in subtitle_dict.items()}
         references = {k: v for k, v in references.items() if v}
         if references:
@@ -2580,7 +2637,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             # source hints only after the shared global context.
             system_prompt += style_rules
 
-        messages = [
+        return [
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
@@ -2594,6 +2651,9 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 ),
             },
         ]
+
+    def _agent_loop(self, system_prompt: str, subtitle_dict: Dict[str, str]) -> Dict[str, Any]:
+        messages = self._batch_translation_messages(system_prompt, subtitle_dict)
         last_response_dict = None
         # llm 反馈循环
         for step in range(self.MAX_STEPS):
@@ -2775,6 +2835,46 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             result.append(item)
         return result
 
+    def _dialogue_reading(self, key, source):
+        from subforge.core.translate.quality.references import dialogue_reading
+
+        if not str(key).isdigit() or self.target_language.value not in {
+            "简体中文",
+            "繁体中文",
+            "粤语",
+        }:
+            return {}
+        return dialogue_reading(
+            int(key),
+            source,
+            self._all_source_by_index,
+            self._gap_after_index,
+            self._all_speaker_by_index,
+        )
+
+    def _dialogue_translation_error(self, key, source, target):
+        evidence = self._dialogue_reading(key, source)
+        if self.target_language.value == "粤语":
+            return ""
+        if evidence.get("comparison_property_source") and re.fullmatch(
+            r"(?:它|这|那|這)?(?:就|可)?不像.{1,16}(?:那样|那樣|那种|那種)[。.!！ ]*",
+            target.strip(),
+        ):
+            return f"Cue {key}: name the property established by '{evidence['comparison_property_source']}' so the comparison is intelligible."
+        if evidence.get("qualifies_negative_comparison") and re.match(
+            r"^不(?:[，,。！!、\s]|$)", target.strip()
+        ):
+            return f"Cue {key}: this reply endorses a negative comparison and qualifies when it held. Recheck the standalone 不."
+        if evidence.get("qualifies_negative_comparison") and re.search(
+            r"(?:一开始|一開始|当初|當初|最初)也是[。！!？?\s]*$", target
+        ):
+            return f"Cue {key}: express when the comparison held as a complete reply. The translation leaves 也是 without a referent."
+        if evidence.get("earlier_state") and re.search(
+            r"(?:开头|開頭|片头|片頭)(?:也|[，。！？、\s]|$)", target
+        ):
+            return f"Cue {key}: the nearby change places this claim in an earlier period. Recheck the temporal referent."
+        return ""
+
     def _current_subtitles_payload(self, subtitle_dict: Dict[str, str]) -> Dict[str, Any]:
         """Attach anonymous dialogue turns without mixing labels into source text."""
         has_speakers = any(
@@ -2783,11 +2883,14 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         has_languages = any(
             self._all_language_by_index.get(int(key)) for key in subtitle_dict if str(key).isdigit()
         )
-        if not has_speakers and not has_languages:
+        readings = {k: hint for k, src in subtitle_dict.items() if (hint := self._dialogue_reading(k, src))}
+        if not has_speakers and not has_languages and not readings:
             return dict(subtitle_dict)
         payload: Dict[str, Any] = {}
         for key, source in subtitle_dict.items():
-            item = {"source": source}
+            item: dict[str, Any] = {"source": source}
+            if key in readings:
+                item["read_only_dialogue_context"] = readings[key]
             if has_speakers:
                 item["speaker"] = self._all_speaker_by_index.get(int(key), "")
             if has_languages:
@@ -2807,11 +2910,18 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             include_languages=has_languages,
         )
 
-    def _target_language_style_rules(self, source_texts=()) -> str:
-        return target_language_style_rules(
-            self.target_language.value,
-            source_texts,
+    def prepare_domain_glossary(self, source_texts: Iterable[str]) -> None:
+        self._glossary = select_glossary(
+            source_texts, self.target_language.value, self.glossary_domain,
         )
+
+    def _glossary_guidance(self, source_texts: Iterable[str]) -> str:
+        return self._glossary.guidance(source_texts) if self._glossary else ""
+
+    def _target_language_style_rules(self, source_texts=()) -> str:
+        sources = tuple(source_texts)
+        rules = target_language_style_rules(self.target_language.value, sources)
+        return rules + self._glossary_guidance(sources)
 
     def _validate_llm_response(
         self,
@@ -2933,6 +3043,10 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                     "Speaker identifiers are metadata only and must not appear in translated "
                     f"subtitle text. Remove speaker labels from keys: {leaked_speakers[:20]}",
                 )
+
+        for key, source in subtitle_dict.items():
+            if error := self._dialogue_translation_error(key, source, _extract_text(response_dict[key])):
+                return False, error
 
         key_label_ok, key_label_error = self._validate_no_key_label_leakage(
             response_dict,
@@ -3114,10 +3228,18 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             if not generic_demo.search(str(source or "")) or not str(key).isdigit():
                 continue
             index = int(key)
-            local_source = " ".join(
-                self._all_source_by_index.get(position, "")
-                for position in range(max(1, index - 4), index + 1)
-            )
+            # A named visual inspection supersedes an earlier listening demo.
+            if re.search(r"\b(?:under the hood|engine bay|open the trunk)\b", source, re.I) and not audio_context.search(source):
+                continue
+            context = [source]
+            for position in range(index - 1, max(0, index - 5), -1):
+                if (
+                    not self._source_pair_has_single_turn(position, position + 1)
+                    or self._gap_after_index.get(position, 0) >= 1800
+                ):
+                    break
+                context.append(self._all_source_by_index.get(position, ""))
+            local_source = " ".join(reversed(context))
             if not audio_context.search(local_source):
                 continue
             translated = str(extract_text(response_dict.get(key, "")) or "")
@@ -3996,6 +4118,27 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 f"Boundary-edit instructions were found in keys: {boundary_edits[:20]}",
             )
 
+        keys = sorted(subtitle_dict, key=lambda key: int(key) if key.isdigit() else 0)
+        for left_key, right_key in zip(keys, keys[1:]):
+            if not left_key.isdigit() or not right_key.isdigit() or int(right_key) != int(left_key) + 1:
+                continue
+            if left_key not in response_dict or right_key not in response_dict:
+                continue
+            a, b = int(left_key), int(right_key)
+            if not self._source_pair_has_single_turn(a, b):
+                continue
+            if repeats_source_experience(
+                subtitle_dict[left_key], subtitle_dict[right_key],
+                extract_text(response_dict.get(left_key, "")),
+                extract_text(response_dict.get(right_key, "")),
+            ):
+                return False, (
+                    "Adjacent translations repeat a source-owned experience. The superlative "
+                    "and its perfect relative clause express one experience; render its "
+                    "actor, action, lifetime scope and qualification once across the pair. "
+                    f"Suspicious pairs: {left_key}-{right_key}"
+                )
+
         source_owners: dict[str, set[str]] = {}
         for key, source in subtitle_dict.items():
             for token in self._context_ownership_tokens(source):
@@ -4094,6 +4237,20 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             if not re.match(r"^if\b", source, flags=re.IGNORECASE):
                 continue
             translated = extract_text(response_dict.get(key, ""))
+            # Repeated "if" in an indirect question introduces the second
+            # alternative, not a condition ("I didn't know if X, if Y").
+            if key.isdigit() and re.match(r"^(?:或者|或是|还是|還是|抑或)", translated.strip()):
+                index = int(key)
+                preceding = subtitle_dict.get(str(index - 1)) or self._all_source_by_index.get(index - 1, "")
+                if (
+                    self._source_pair_has_single_turn(index - 1, index)
+                    and self._gap_after_index.get(index - 1, 0) < self.SEPARATED_DISPLAY_GAP_MS
+                    and re.search(
+                        r"\b(?:know|knew|sure|wonder(?:ed|ing)?|tell|asked)\s+(?:if|whether)\b[^.!?;]+$",
+                        preceding.strip(), re.I,
+                    )
+                ):
+                    continue
             if not condition_translation_pattern.search(translated):
                 missing_conditions.append(str(key))
         if missing_conditions:
@@ -4594,6 +4751,12 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             for token in tokens
             if (match := re.fullmatch(r"(\d{2,4})s", token, flags=re.IGNORECASE))
         }
+        # Only a lowercase plural suffix on an engine layout, never a
+        # model variant such as X100S or a different cylinder count.
+        aliases.update(
+            m.group(1).lower()
+            for m in re.finditer(r"\b([Vv](?:6|8|10|12|16))s\b", str(text or ""))
+        )
         return tokens | aliases
 
     @staticmethod
@@ -5074,6 +5237,14 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         self, response_dict: Dict[str, Any], subtitle_dict: Dict[str, str], extract_text
     ) -> Tuple[bool, str]:
         """Retain the legacy validator contract during typed-rule migration."""
+        if self._glossary and self._glossary.alias_pattern:
+            for key, source in subtitle_dict.items():
+                original = self._all_source_by_index.get(int(key), source) if str(key).isdigit() else source
+                for _, term in self._glossary.confirmed_matches(original):
+                    name = term.target
+                    target = extract_text(response_dict.get(key, ""))
+                    if not re.search(rf"(?<![A-Za-z0-9-]){re.escape(name)}(?![A-Za-z0-9-])", str(target)):
+                        return False, f"Preserve the confirmed model spelling {name} in key {key}."
         diagnostics = self._inspect_preserved_tokens(
             response_dict,
             subtitle_dict,
@@ -5280,7 +5451,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         for data in subtitle_chunk:
             if self._fatal_provider_error.is_set():
                 raise RuntimeError(self._fatal_provider_message or "LLM provider request rejected")
-            current = {str(data.index): data.original_text}
+            current = {str(data.index): self._source_for_translation(data.original_text)}
             messages = [
                 {
                     "role": "system",
@@ -5338,9 +5509,11 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                     # Keep the newest genuine target-language answer as a recovery
                     # candidate. A later strict fact/alignment check may still reject
                     # it, but discarding it would leave an avoidable empty subtitle.
+                    if error := self._dialogue_translation_error(str(data.index), data.original_text, translated_text):
+                        raise RuntimeError(error)
                     best_effort_item = replace(data, translated_text=translated_text)
                     current_response = {str(data.index): translated_text}
-                    current_source = {str(data.index): data.original_text}
+                    current_source = current
                     preserved_ok, preserved_error = self._validate_preserved_tokens(
                         current_response,
                         current_source,
@@ -5521,11 +5694,20 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         return finalized
 
     def _record_structure_review(self, source_list, translated_list) -> None:
+        from subforge.core.split.syntax_units import speech_unit_at_seam
+
         if self.target_language.value not in {"简体中文", "繁体中文", "粤语"}:
             return
         checked = {a.index for a, b in zip(source_list, source_list[1:]) if b.index == a.index + 1}
         by_index = {s.index: s for s in translated_list}
         unresolved = set(self._mandatory_chinese_fluency_candidates(source_list, by_index))
+        # Translation can read smoothly by moving meaning across the timestamp.
+        # A locked source with a broken speech unit still needs source retiming.
+        unresolved.update(
+            a.index for a, b in zip(source_list, source_list[1:])
+            if self._source_pair_has_single_turn(a.index, b.index)
+            and speech_unit_at_seam(a.original_text.strip(), b.original_text.strip())
+        )
         unresolved.update(checked & self._structure_failures)
         previous = self.structure_review
         unresolved.update(set(previous.get("unresolved_boundaries", [])) - checked)
@@ -6229,6 +6411,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         if not left or not right or re.search(r"[.!?][\"')\]]*$", left):
             return False
 
+        if superlative_relative_clause(left, right) is not None:
+            return True
         right_lower = right.lower()
         dependent_heads = (
             "and ",
@@ -6266,16 +6450,23 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             )
         )
 
-    @classmethod
     def _has_repetitive_dependent_boundary(
-        cls,
+        self,
         pair_sources: List[SubtitleProcessData],
         response_dict: Dict[str, str],
     ) -> bool:
         """Gate dependent-boundary repair on evidence of duplicated target meaning."""
-        if not cls._has_dependent_source_boundary(pair_sources):
+        if not self._has_dependent_source_boundary(pair_sources):
             return False
 
+        if not self._source_pair_has_single_turn(pair_sources[0].index, pair_sources[1].index):
+            return False
+        if repeats_source_experience(
+            pair_sources[0].original_text, pair_sources[1].original_text,
+            str(response_dict.get(str(pair_sources[0].index), "")),
+            str(response_dict.get(str(pair_sources[1].index), "")),
+        ):
+            return True
         right_source = pair_sources[1].original_text.strip().lower()
         if re.match(
             r"^(?:i|we|you)\s+(?:think|believe|guess),?\s+that\b",
@@ -6284,7 +6475,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             return True
 
         targets = [
-            cls._normalized_target_text(str(response_dict.get(str(item.index), "")))
+            self._normalized_target_text(str(response_dict.get(str(item.index), "")))
             for item in pair_sources
         ]
         if min(map(len, targets), default=0) < 6:
@@ -6293,7 +6484,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         source_tokens = [
             {
                 token
-                for token in cls._normalized_source_text(item.original_text).split()
+                for token in self._normalized_source_text(item.original_text).split()
                 if len(token) >= 4
                 and token
                 not in {
@@ -6438,7 +6629,9 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 if index in position_by_index and position_by_index[index] + 1 < len(source_list)
             }
         )
-        windows = self._chinese_fluency_windows(source_list, confirmed_positions)
+        windows = self._chinese_fluency_windows(
+            source_list, confirmed_positions, compact_indices=set(mandatory)
+        )
         if not windows:
             return
         # Only disjoint groups can run concurrently. Shared cues are committed
@@ -6463,8 +6656,28 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 )
                 for group in groups
             ]
-            for future in as_completed(futures):
-                translated_by_index.update(future.result())
+            # Commit in document order. A repaired edge may strand the first
+            # word of an adjacent cue that was outside the rewrite window.
+            for group, future in zip(groups, futures):
+                result = future.result()
+                start = position_by_index[group[0][0].index]
+                stop = position_by_index[group[-1][-1].index]
+                edges = [
+                    source_list[i:i + 2] for i in (start - 1, stop)
+                    if 0 <= i < len(source_list) - 1
+                ]
+                proposed = {**translated_by_index, **result}
+                introduced = {
+                    pair[0].index for pair in edges
+                    if self._mandatory_chinese_fluency_candidates(pair, proposed)
+                    and not self._mandatory_chinese_fluency_candidates(pair, translated_by_index)
+                }
+                if introduced:
+                    with self._pending_alignment_repair_lock:
+                        self._structure_failures.update(w[0].index for w in group)
+                    logger.warning("Rejected repair introducing neighboring breaks: %s", introduced)
+                    continue
+                translated_by_index.update(result)
 
     def _repair_chinese_fluency_group(
         self,
@@ -6541,7 +6754,9 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         Optional[Exception],
     ]:
         """Repair one independent window without mutating document state."""
-        deferred = self._defer_paused_source_connective(window, current)
+        deferred = self._reorder_negated_exception(window, current)
+        if deferred is None:
+            deferred = self._defer_paused_source_connective(window, current)
         if deferred is not None:
             try:
                 self._validate_chinese_fluency_repair(window, current, deferred)
@@ -6549,7 +6764,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             except (LLMRequestCancelled, InterruptedError):
                 raise
             except Exception:
-                logger.debug("Deferred connective did not pass window validation")
+                logger.debug("Proposed clause reordering did not pass window validation")
         deterministic = self._deterministic_chinese_fluency_fallback(
             window,
             current,
@@ -6561,7 +6776,13 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             ),
         )
         if deterministic is not None:
-            return window, deterministic, None
+            try:
+                self._validate_chinese_fluency_repair(window, current, deterministic)
+                return window, deterministic, None
+            except (LLMRequestCancelled, InterruptedError):
+                raise
+            except Exception as error:
+                logger.debug("Local wording move failed window validation: %s", error)
         repair_error: Exception | None = None
         feedback = ""
         fresh_reasoning_attempted = self._should_reason_about_chinese_fluency_window(
@@ -6697,6 +6918,36 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 self._record_reasoning_metric("rejected_repairs")
         return window, None, repair_error
 
+    def _reorder_negated_exception(self, window, current):
+        """Propose a scope-preserving Chinese 除了…几乎没有… frame for fidelity review."""
+        result = {item.index: item for item in current}
+        for left, right in zip(window, window[1:]):
+            if not (
+                negated_exception(left.original_text, right.original_text)
+                and self._source_pair_has_single_turn(left.index, right.index)
+                and self._gap_after_index.get(left.index, 0) < self.SEPARATED_DISPLAY_GAP_MS
+            ):
+                continue
+            a, b = result[left.index], result[right.index]
+            claim = re.fullmatch(
+                r"(.{4,}?)[，, ]+(?:让)?你(?:在这(?:儿|里|里面))?(?:基本|几乎)?"
+                r"(?:摸|碰|看|找)不到什么(?:东西)?[，, ]*", a.translated_text,
+            )
+            exception = re.fullmatch(
+                r"(除了[^，,。！？]{1,36}?)[，, ]+你会(?:想|觉得)[，,：: ]*", b.translated_text,
+            )
+            if claim and exception:
+                sense = re.search(r"\b(touching|seeing|finding)\b", left.original_text, re.I)
+                if sense is None:
+                    continue
+                verb = {"touching": "摸", "seeing": "看", "finding": "找"}[sense[1].lower()]
+                result[left.index] = replace(a, translated_text=claim[1] + f"，从这里{verb}得到的东西就能看出来")
+                result[right.index] = replace(
+                    b, translated_text=exception[1] + "，几乎没有什么会让你觉得",
+                )
+                return [result[item.index] for item in window]
+        return None
+
     def _defer_paused_source_connective(self, window, current):
         """Propose only an existing adversative marker after an explicit pause.
 
@@ -6732,6 +6983,51 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             changed = True
         return [result[s.index] for s in window] if changed else None
 
+    def _experience_boundary_constraints(self, source_items: List[SubtitleProcessData]) -> list[dict]:
+        constraints = []
+        for left, right in zip(source_items, source_items[1:]):
+            frame = superlative_relative_clause(left.original_text, right.original_text)
+            if frame is None or not self._source_pair_has_single_turn(left.index, right.index):
+                continue
+            constraints.append({
+                "keys": [str(left.index), str(right.index)],
+                "source_unit": "superlative noun with a perfect experiential relative clause",
+                "experience_owner": str(right.index),
+                "actor": frame[0],
+                "action": frame[1],
+                "instruction": (
+                    "Keep the item and its evaluation legible in the left key; let the right "
+                    "key express the personal/lifetime comparison as a readable clause. "
+                    "Keep the experiencer subject and its perfect predicate together in the right "
+                    "key; do not anticipate them in the left key unless explicitly spoken there. "
+                    "Minimal shared noun or degree scaffolding is allowed, but state the relative "
+                    "clause's experience only once. Give the right cue an explicit linking "
+                    "predicate (such as 是/属于) or a complete experiencer predicate; a bare "
+                    "experiential noun phrase is still unreadable on its own. Do not strand 过的/過的 before 最 or split "
+                    "最…的 from 之一. Preserve lifetime scope, negation, and qualifications "
+                    "such as 'one of'. Preserve any genuine repetition spoken elsewhere in the source."
+                ),
+            })
+        return constraints
+
+    def _fluency_constraints(self, items: List[SubtitleProcessData]) -> list[dict]:
+        constraints = self._experience_boundary_constraints(items)
+        for left, right in zip(items, items[1:]):
+            if (
+                self._source_pair_has_single_turn(left.index, right.index)
+                and negated_exception(left.original_text, right.original_text)
+            ):
+                constraints.append({
+                    "keys": [str(left.index), str(right.index)],
+                    "instruction": (
+                        "The exception belongs INSIDE the negation. Keep the main claim on "
+                        "the left. On the right use 除了…，几乎没有什么会… with the following "
+                        "relative clause. Do not imply the speaker cannot touch anything or "
+                        "that the following comparison is an affirmative claim."
+                    ),
+                })
+        return constraints
+
     def _rewrite_chinese_fluency_window_fresh(
         self,
         source_items: List[SubtitleProcessData],
@@ -6753,6 +7049,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             if speaker:
                 value["speaker"] = speaker
             value.update(self._display_boundary_metadata(item.index))
+            if reading := self._dialogue_reading(str(item.index), item.original_text):
+                value["read_only_dialogue_context"] = reading
             reference = self._physical_motion_reference(str(item.index), item.original_text)
             if reference:
                 value["physical_motion_reference"] = reference
@@ -6766,6 +7064,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 "next_source": self._all_source_by_index.get(last_index + 1, ""),
             },
         }
+        if constraints := self._fluency_constraints(source_items):
+            request["boundary_constraints"] = constraints
         japanese_window = any(item.source_language == "ja" for item in source_items)
         if japanese_window:
             request["combined_source"] = "".join(
@@ -7072,6 +7372,14 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             return None
         return [repaired_by_index[item.index] for item in window]
 
+    def _is_interrupted_turn(self, index: int, source: str, target: str) -> bool:
+        """Preserve a marked false start followed by a genuine long silence."""
+        return bool(
+            self._gap_after_index.get(index, 0) >= 1800
+            and re.search(r"(?:\.{3}|…)$", source.strip())
+            and re.search(r"(?:\.{3}|…)$", target.strip())
+        )
+
     def _chinese_fluency_candidates(
         self,
         source_list: List[SubtitleProcessData],
@@ -7094,6 +7402,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             left_item = translated_by_index.get(left_source.index)
             right_item = translated_by_index.get(right_source.index)
             if left_item is None or right_item is None:
+                continue
+            if self._is_interrupted_turn(left_source.index, left_source.original_text, left_item.translated_text):
                 continue
             left_speaker = self._all_speaker_by_index.get(left_source.index, "")
             right_speaker = self._all_speaker_by_index.get(right_source.index, "")
@@ -7230,6 +7540,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             right_item = translated_by_index.get(right.index)
             if left_item is None or right_item is None:
                 continue
+            if self._is_interrupted_turn(left.index, left.original_text, left_item.translated_text):
+                continue
             left_speaker = self._all_speaker_by_index.get(left.index, "")
             right_speaker = self._all_speaker_by_index.get(right.index, "")
             if (
@@ -7267,7 +7579,13 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                 r"[.!?][\"')\]]*$",
                 left.original_text.strip(),
             )
-            if target_signal == "scope adverb is separated from its complement":
+            if (
+                target_signal == "source-backed Chinese syntax unit is split"
+                and self._source_pair_has_single_turn(left.index, right.index)
+                and not separated_display
+            ):
+                mandatory.append(left.index)
+            elif target_signal == "scope adverb is separated from its complement":
                 mandatory.append(left.index)
             elif strong_dependency and (target_signal or repeated_dependency):
                 mandatory.append(left.index)
@@ -7369,7 +7687,6 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         assessment = assess_english_boundary(left, right)
         if assessment.unstable:
             return "; ".join(assessment.reasons) or "unstable source boundary"
-
         right_lower = right.lower()
         if re.match(
             r"^(?:after|before|because|when|where|which|who|whose|as well\b|"
@@ -7541,6 +7858,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         self,
         source_list: List[SubtitleProcessData],
         confirmed_positions: list[int],
+        *, compact_indices: set[int] | None = None,
     ) -> list[List[SubtitleProcessData]]:
         """Build compact repair windows that include the full local dependency chain."""
         if not confirmed_positions:
@@ -7555,6 +7873,11 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         def linked(left_position: int, right_position: int) -> int:
             left = source_list[left_position]
             right = source_list[right_position]
+            if (
+                not self._source_pair_has_single_turn(left.index, right.index)
+                or self._gap_after_index.get(left.index, 0) >= 1800
+            ):
+                return 0
             left_speaker = self._all_speaker_by_index.get(left.index, "")
             right_speaker = self._all_speaker_by_index.get(right.index, "")
             if left_speaker and right_speaker and left_speaker != right_speaker:
@@ -7579,7 +7902,12 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         for cluster in clusters:
             start = cluster[0]
             end = cluster[-1] + 1
-            while end - start + 1 < self.CHINESE_FLUENCY_MAX_WINDOW:
+            # Localized mandatory defects need only one neighboring clause.
+            # Longer confirmed chains still retain all their affected keys.
+            limit = 3 if compact_indices and all(
+                source_list[p].index in compact_indices for p in cluster
+            ) else self.CHINESE_FLUENCY_MAX_WINDOW
+            while end - start + 1 < limit:
                 left_risk = linked(start - 1, start) if start > 0 else 0
                 right_risk = linked(end, end + 1) if end + 1 < len(source_list) else 0
                 if not left_risk and not right_risk:
@@ -7588,7 +7916,7 @@ Return exactly one JSON object with all and only the current_subtitles keys:
                     end += 1
                 else:
                     start -= 1
-            if expanded and start <= expanded[-1][1] + 1:
+            if expanded and start <= expanded[-1][1]:
                 previous_start, previous_end = expanded[-1]
                 expanded[-1] = (previous_start, max(previous_end, end))
             else:
@@ -7626,6 +7954,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
             if multispeaker:
                 value["speaker"] = self._all_speaker_by_index.get(item.index, "")
             value.update(self._display_boundary_metadata(item.index))
+            if reading := self._dialogue_reading(str(item.index), item.original_text):
+                value["read_only_dialogue_context"] = reading
             reference = self._physical_motion_reference(str(item.index), item.original_text)
             if reference:
                 value["physical_motion_reference"] = reference
@@ -7633,6 +7963,8 @@ Return exactly one JSON object with all and only the current_subtitles keys:
         first_index = source_items[0].index
         last_index = source_items[-1].index
         request_payload: Dict[str, Any] = {"items": payload}
+        if constraints := self._fluency_constraints(source_items):
+            request_payload["boundary_constraints"] = constraints
         japanese_window = any(item.source_language == "ja" for item in source_items)
         if japanese_window:
             request_payload["combined_source"] = "".join(
@@ -7841,6 +8173,8 @@ Rewrite only the provided translations. Keep every key, timestamp boundary, fact
         current_items: List[SubtitleProcessData],
         repaired_items: List[SubtitleProcessData],
     ) -> None:
+        if [s.index for s in repaired_items] != [s.index for s in source_items]:
+            raise ValueError("fluency repair changed cue order or ownership")
         source_dict = {
             str(item.index): self._source_for_translation(item.original_text)
             for item in source_items
@@ -7859,12 +8193,15 @@ Rewrite only the provided translations. Keep every key, timestamp boundary, fact
         if not valid:
             raise ValueError(error)
 
+        # Missing translations have no prior length. Only compare the same
+        # previously translated cues on both sides of a fluency repair.
+        existing = {item.index for item in current_items if item.translated_text.strip()}
         current_length = len(
             self._normalized_target_text("".join(item.translated_text for item in current_items))
         )
-        repaired_length = len(
-            self._normalized_target_text("".join(item.translated_text for item in repaired_items))
-        )
+        repaired_length = len(self._normalized_target_text("".join(
+            item.translated_text for item in repaired_items if item.index in existing
+        )))
         if current_length and not (0.65 <= repaired_length / current_length <= 1.45):
             raise ValueError("fluency repair changed the combined translation length too much")
 
@@ -8011,6 +8348,25 @@ Rewrite only the provided translations. Keep every key, timestamp boundary, fact
             if allows_edited_handoff
             else " No meaning may move across a speaker turn."
         )
+        fidelity_input = payload
+        if any(
+            negated_exception(left.original_text, right.original_text)
+            for left, right in zip(source_items, source_items[1:])
+        ):
+            fidelity_input = {
+                "whole_source": combined_source,
+                "whole_translation": combined_target,
+                "timed_cues": payload,
+            }
+            handoff_rule += (
+                " Judge negation against whole_source and whole_translation together, then "
+                "check timed_cues for display and identity. The source asserts "
+                "'almost none of the objects perceived, apart from X, evoke impression Y'. "
+                "It does NOT assert that the person cannot touch or see objects. A positive "
+                "sensory topic in the first cue followed by 除了X，几乎没有什么会让你觉得Y "
+                "in the next cues preserves this ONE negation. Verify the sensory action, X, "
+                "Y, and the negative scope together across this specific construction."
+            )
         messages = [
             {
                 "role": "system",
@@ -8038,10 +8394,11 @@ Rewrite only the provided translations. Keep every key, timestamp boundary, fact
                     "under the left key. Do not accept replacing them with the next key's predicate, "
                     "a generic pronoun, or an omitted subject. "
                     + handoff_rule
+                    + self._glossary_guidance([combined_source])
                     + ' Return only {"valid": true_or_false, "issues": ["brief issue"]}.'
                 ),
             },
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(fidelity_input, ensure_ascii=False)},
         ]
         key = generate_cache_key(
             {
@@ -8090,30 +8447,28 @@ Rewrite only the provided translations. Keep every key, timestamp boundary, fact
                 + "; ".join(issue.strip() for issue in issues if issue.strip())
             )
 
+    def _document_evidence_digest(self) -> str:
+        # Validation and fallback can consult the whole document for canonical
+        # names and timing evidence, even when the first-pass prompt is local.
+        return generate_cache_key({
+            "sources": self._all_source_by_index,
+            "speakers": self._all_speaker_by_index,
+            "languages": self._all_language_by_index,
+            "gaps": self._gap_after_index,
+        })
+
     def _get_cache_key(self, chunk: List[SubtitleProcessData]) -> str:
-        """生成缓存键"""
-        class_name = self.__class__.__name__
-        chunk_key = generate_cache_key(chunk)
-        lang = self.target_language.value
-        model = self.model
-        base_url = str(
-            getattr(self.llm_client, "_subforge_base_url", "") or os.getenv("OPENAI_BASE_URL", "")
-        ).strip()
-        provider_key = generate_cache_key(base_url)[:16]
-        prompt_key = generate_cache_key(
-            {
-                "custom_prompt": self.custom_prompt,
-                "reflect": self.is_reflect,
-                "max_word_count_cjk": self.max_word_count_cjk,
-                "context": self.translation_context.fingerprint(),
-                "dialogue_speakers": {
-                    data.index: self._all_speaker_by_index.get(data.index, "") for data in chunk
-                },
-                "prompt_version": (
-                    "context-v42-terminology-boundary-review"
-                    if self._is_multispeaker_document()
-                    else "context-v36-terminology-boundary-review"
-                ),
-            }
-        )
-        return f"{class_name}:{chunk_key}:{lang}:{provider_key}:{model}:{prompt_key}"
+        """Identify the actual first-pass request and the evidence used by review."""
+        prompt, sources = self._batch_translation_inputs(chunk)
+        digest = generate_cache_key({
+            "messages": self._batch_translation_messages(prompt, sources),
+            "model": self.model,
+            "provider": translation_provider_endpoint(self.llm_client),
+            "target": self.target_language.value,
+            "reflect": self.is_reflect,
+            "reading_budget": self.max_word_count_cjk,
+            "temperature": self.TRANSLATION_TEMPERATURE,
+            "originals": [(item.index, item.original_text, item.source_language) for item in chunk],
+            "review_evidence": self._document_cache_fingerprint or self._document_evidence_digest(),
+        })
+        return f"{type(self).__name__}:context-v44:{digest}"

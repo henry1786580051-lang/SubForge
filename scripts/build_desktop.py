@@ -468,11 +468,11 @@ def inject_packaged_mlx_runtime() -> None:
         return
 
     package_sources: dict[str, Path] = {}
-    for package_name in ("mlx", "mlx_whisper"):
+    for package_name in ("mlx", "mlx_whisper", "mlx_audio"):
         spec = importlib.util.find_spec(package_name)
         if spec is None or not spec.submodule_search_locations:
             raise RuntimeError(
-                f"Missing {package_name}; install the whisperx extra before packaging"
+                f"Missing {package_name}; install the whisperx extra and transcribe2 group before packaging"
             )
         package_sources[package_name] = Path(next(iter(spec.submodule_search_locations)))
 
@@ -707,6 +707,7 @@ def _verify_data_root(data_root: Path, label: str) -> None:
                 data_root / "mlx.metallib",
                 data_root / "mlx" / "lib" / "mlx.metallib",
                 data_root / "mlx_whisper" / "__init__.py",
+                data_root / "mlx_audio" / "stt" / "models" / "cohere_asr_v2" / "cohere_asr_v2.py",
             ]
         )
     missing = [str(path.relative_to(ROOT)) for path in required if not path.exists()]

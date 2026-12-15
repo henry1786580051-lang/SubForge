@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
 from subforge.core.asr.asr_data import ASRData
@@ -19,7 +20,7 @@ from subforge.core.llm import (
 )
 from subforge.core.llm.client import ReasoningMode
 from subforge.core.translate.types import TargetLanguage
-from subforge.core.utils.cache import generate_cache_key
+from subforge.core.utils.cache import generate_cache_key, get_translate_cache, is_cache_enabled
 from subforge.core.utils.logger import setup_logger
 
 logger = setup_logger("translation_context")
@@ -156,6 +157,14 @@ def is_unsafe_global_term_source(source: str) -> bool:
         return False
 
     return bool(tokens) and all(is_grammatical(token) for token in tokens)
+
+
+def translation_provider_endpoint(client: Any) -> str:
+    return str(
+        getattr(client, "_subforge_base_url", None)
+        or getattr(client, "base_url", None)
+        or os.getenv("OPENAI_BASE_URL", "")
+    ).strip()
 
 
 @dataclass(frozen=True)
@@ -981,7 +990,8 @@ def _document_call_to_action_entity_candidates(
         self_media_evidence = any(
             re.search(
                 rf"\b(?:filmed|produced|created|made)\s+for\s+(?:the\s+)?{re.escape(value)}\b|"
-                rf"\b{re.escape(value)}(?:['’]s)?\s+(?:channel|video|team)\b",
+                rf"\b{re.escape(value)}(?:['’]s)?\s+channel\b|"
+                rf"\b{re.escape(value)}['’]s\s+(?:video|team)\b",
                 segment,
                 flags=re.IGNORECASE,
             )
@@ -999,11 +1009,17 @@ def _document_call_to_action_entity_candidates(
     recurring_compact = {
         re.sub(r"[^a-z0-9]", "", item["canonical"].casefold()) for item in recurring
     }
+    # A navigational "follow the drive route" and a product's review video
+    # establish neither a subscription request nor a channel identity.
     pattern = re.compile(
-        r"\b(?:subscribe(?:d|ing)?\s+to|follow(?:ing)?(?:\s+us)?(?:\s+on)?)\s+"
-        r"(?:the\s+)?(?P<heard>[A-Z][A-Za-z0-9&.-]{1,20})\b",
+        r"\b(?:subscrib(?:e|ed|ing)\s+to|follow(?:ing)?\s+us\s+on|"
+        r"follow(?:ing)?(?=\s+(?:the\s+)?[\w&.-]+\s+(?:channel|for more videos)\b))"
+        r"\s+(?:the\s+)?(?P<heard>[A-Za-z0-9][A-Za-z0-9&.-]{1,20})\b",
         re.IGNORECASE,
     )
+    # These corrections become global terminology. An occurrence outside the
+    # subscription phrase prevents us from treating every use as the same name.
+    outside_requests = " ".join(pattern.sub(" ", segment) for segment in normalized_segments)
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, segment in enumerate(normalized_segments):
@@ -1011,6 +1027,8 @@ def _document_call_to_action_entity_candidates(
             heard = match.group("heard")
             heard_compact = re.sub(r"[^a-z0-9]", "", heard.casefold())
             if heard_compact in recurring_compact or heard_compact in seen:
+                continue
+            if re.search(rf"(?<!\w){re.escape(heard)}(?!\w)", outside_requests, re.I):
                 continue
             seen.add(heard_compact)
             start = max(0, index - 1)
@@ -2196,20 +2214,60 @@ def build_translation_context(
     use_cache: bool = True,
     llm_client: Any = None,
     cache_namespace: str = "",
+    reuse_document_context: bool = False,
 ) -> TranslationContext:
     """Build source context and automatically verify terms on supported task clients."""
-    context = _build_translation_context(
-        asr_data, model, target_language, custom_prompt, use_cache, llm_client, cache_namespace,
-    )
     from subforge.core.translate.web_research import (
+        CACHE_SECONDS,
+        RESEARCH_REVISION,
         research_translation_terms,
         supports_web_research,
     )
 
-    if not supports_web_research(llm_client):
-        return context
+    research = supports_web_research(llm_client)
+    cache_key = None
+    if reuse_document_context and use_cache and is_cache_enabled():
+        # Context extraction and terminology research use document-wide evidence,
+        # including names outside the sampled transcript sent to the model.
+        digest = generate_cache_key({
+            "source_turns": [(s.text, s.speaker_id) for s in asr_data.segments],
+            "target": target_language.value,
+            "model": model,
+            "provider": translation_provider_endpoint(llm_client),
+            "custom_prompt": custom_prompt,
+            "namespace": cache_namespace,
+            "research": RESEARCH_REVISION if research else None,
+        })
+        cache_key = f"translation-context-v2:{digest}"
+        try:
+            cached = get_translate_cache().get(cache_key)
+        except Exception:
+            logger.warning("Could not read cached document context", exc_info=True)
+        else:
+            if isinstance(cached, TranslationContext):
+                if not cached.research_report:
+                    return cached
+                report = dict(cached.research_report, context_cache_hit=True, requests=0,
+                              successful_requests=0, cache_hits=0, max_tool_cost_cny=0)
+                return replace(cached, research_report=report)
 
-    return research_translation_terms(
-        context, transcript=_compact_transcript(segment.text for segment in asr_data.segments),
-        model=model, target_language=target_language.value, client=llm_client,
+    context = _build_translation_context(
+        asr_data, model, target_language, custom_prompt, use_cache, llm_client, cache_namespace,
     )
+    if research:
+        context = research_translation_terms(
+            context, transcript=_compact_transcript(segment.text for segment in asr_data.segments),
+            model=model, target_language=target_language.value, client=llm_client,
+        )
+    report = context.research_report
+    if (
+        cache_key is not None
+        and context.summary
+        and not report.get("errors")
+        and report.get("status") != "unavailable"
+    ):
+        try:
+            get_translate_cache().set(cache_key, context, expire=CACHE_SECONDS)
+        except Exception:
+            logger.warning("Could not store document context", exc_info=True)
+    return context

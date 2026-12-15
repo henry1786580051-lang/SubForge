@@ -403,32 +403,28 @@ class BaseTranslator(ABC):
     def _safe_translate_chunk(self, chunk: List[SubtitleProcessData]) -> List[SubtitleProcessData]:
         """安全的翻译块"""
         try:
-            cache_key = self._get_cache_key(chunk)
-            if self.cache_namespace:
-                cache_key = f"{self.cache_namespace}:{cache_key}"
+            cache_key = None
             if self.use_cache and is_cache_enabled():
+                cache_key = self._get_cache_key(chunk)
+                if self.cache_namespace:
+                    cache_key = f"{self.cache_namespace}:{cache_key}"
                 try:
                     cached_result = self._cache.get(cache_key, default=None)
+                    if cached_result is not None:
+                        if not isinstance(cached_result, list) or not all(
+                            isinstance(item, SubtitleProcessData) for item in cached_result
+                        ):
+                            raise ValueError("Invalid translation cache entry")
+                        self._validate_translated_list(chunk, cached_result)
                 except Exception:
-                    # Graceful degradation: corrupted cache (e.g. old pickle from app rename)
-                    cached_result = None
-                    self._cache.delete(cache_key)
-                if cached_result is not None:
-                    if isinstance(cached_result, list) and all(
-                        isinstance(item, SubtitleProcessData) for item in cached_result
-                    ):
-                        try:
-                            self._validate_translated_list(chunk, cached_result)
-                        except RuntimeError:
-                            logger.warning(
-                                "Discarding invalid translation cache entry: %s", cache_key
-                            )
-                            self._cache.delete(cache_key)
-                        else:
-                            return cached_result
-                    else:
-                        logger.warning("Discarding invalid translation cache entry: %s", cache_key)
-                        self._cache.delete(cache_key)
+                    # A corrupt or unreadable entry can be replaced by the next
+                    # successful generation. A cache failure must not lose work.
+                    logger.warning("Ignoring unreadable or invalid translation cache entry: %s", cache_key)
+                else:
+                    if cached_result is not None:
+                        if self.update_callback:
+                            self.update_callback(cached_result)
+                        return cached_result
 
             result = self._translate_chunk(chunk)
             self._validate_translated_list(chunk, result)
@@ -439,8 +435,11 @@ class BaseTranslator(ABC):
             if self.update_callback:
                 self.update_callback(result)
 
-            if self.use_cache and result_is_stable and is_cache_enabled():
-                self._cache.set(cache_key, result, expire=86400 * 7)
+            if cache_key is not None and result_is_stable and is_cache_enabled():
+                try:
+                    self._cache.set(cache_key, result, expire=86400 * 7)
+                except Exception:
+                    logger.warning("Could not store translation cache entry: %s", cache_key)
             return result
 
         except Exception as e:

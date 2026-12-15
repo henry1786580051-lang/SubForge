@@ -15,11 +15,14 @@ from app.core.task_manager import TaskResourceBusyError, task_manager
 from app.security import grant_path, validate_path
 from app.services.task_runtime import create_pipeline_context, schedule_background_task
 from subforge.application import subtitle_preview_segments
+from subforge.core.split.source_timing import broken_units, matching_media, recover_source_timing
+from subforge.core.translate.glossaries import GlossaryDomain
 from subforge.core.translate.quality.pipeline_identity import (
     LEGACY_TRANSLATION_PIPELINE,
     TranslationPipelineIdentity,
     resolve_translation_pipeline_identity,
 )
+from subforge.core.utils.subtitle_text import finalize_chinese_translation_punctuation
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -123,16 +126,17 @@ def _save_recovery_file(
     from subforge.config import WORK_PATH
     from subforge.core.entities import SubtitleLayoutEnum
 
-    def save(path: Path) -> None:
-        data.save(str(path), layout=SubtitleLayoutEnum.TRANSLATE_ON_TOP, speaker_style="none")
+    def save(path: Path, *, numbered: bool = False) -> Path:
+        return data.save_new_srt(
+            path, numbered=numbered, layout=SubtitleLayoutEnum.TRANSLATE_ON_TOP, speaker_style="none",
+        )
 
     try:
         path = _pipeline_result_path(
             input_file, "recovery", pipeline_identity,
             task_id=task_id, configured_work_dir=configured_work_dir,
         )
-        save(path)
-        return path
+        return save(path, numbered=not pipeline_identity.is_candidate)
     except Exception as error:
         logger.warning("Primary recovery save failed for task %s: %s", task_id, error)
 
@@ -156,6 +160,9 @@ def _save_recovery_file(
 class SubtitleRequest(BaseModel):
     subtitle_file: str = Field(max_length=4096)
     media_file: str | None = Field(default=None, max_length=4096)
+    glossary_domain: GlossaryDomain = Field(
+        default="auto", description="Domain termbase for English to Simplified Chinese LLM translation.",
+    )
     target_language: Literal[
         "chinese",
         "english",
@@ -210,7 +217,9 @@ def _resolve_custom_prompt(request_prompt: str | None, persisted_prompt: str) ->
     return persisted_prompt if request_prompt is None else request_prompt
 
 
-def _apply_translation_preview(asr_data, result, translated_indices: set[int]) -> int:
+def _apply_translation_preview(
+    asr_data, result, translated_indices: set[int], *, format_chinese: bool = False,
+) -> int:
     """Apply usable translations and return the unique completed-item count."""
     from subforge.core.translate.base import BaseTranslator
 
@@ -221,7 +230,11 @@ def _apply_translation_preview(asr_data, result, translated_indices: set[int]) -
             and item.translated_text
             and not BaseTranslator._looks_like_placeholder_translation(item.translated_text)
         ):
-            asr_data.segments[idx].translated_text = item.translated_text
+            # Format only the preview copy, leaving the model result and cache intact.
+            asr_data.segments[idx].translated_text = (
+                finalize_chinese_translation_punctuation(item.translated_text)
+                if format_chinese else item.translated_text
+            )
             translated_indices.add(idx)
     return len(translated_indices)
 
@@ -276,6 +289,7 @@ async def _preserve_partial_result(
     *,
     task_id: str,
     partial_srt_path: str | None,
+    format_chinese: bool,
     timing_speech_segments: list[tuple[int, int]],
     timing_media_duration_ms: int | None,
     warnings: list[str],
@@ -288,9 +302,7 @@ async def _preserve_partial_result(
     from app.api.config import get_config_value
 
     try:
-        if req.target_language.lower() in {"chinese", "cantonese"} and bool(
-            get_config_value("replace_chinese_punctuation", True)
-        ):
+        if format_chinese:
             asr_data.replace_chinese_translation_punctuation()
         asr_data.extend_sentence_tails_conservatively(
             timing_speech_segments, media_duration_ms=timing_media_duration_ms,
@@ -350,6 +362,15 @@ def _translation_quality_metadata(translator: object) -> dict[str, Any]:
     return {"quality_review": review} if review else {}
 
 
+def _add_unresolved_units(result: dict[str, Any], data) -> None:
+    unresolved = broken_units(data)
+    if unresolved:
+        review = result.setdefault("quality_review", {})
+        structure = dict(review.get("structure") or {})
+        boundaries = set(structure.get("unresolved_boundaries") or []) | set(unresolved)
+        review["structure"] = {**structure, "status": "needs_review", "unresolved_boundaries": sorted(boundaries)}
+
+
 def _web_research_metadata(report: dict, warnings: list[str]) -> dict:
     if report.get("status") in {"unavailable", "unsupported_provider"}:
         warnings.append("联网术语核实未完成，已继续使用原文上下文翻译。")
@@ -385,6 +406,7 @@ async def _run_subtitle(
     from pathlib import Path as PathLib
 
     partial_srt_path = None
+    format_chinese = False
     recovery_path = None
     asr_data = None
     llm_client = None
@@ -401,6 +423,10 @@ async def _run_subtitle(
     try:
         from app.api.config import get_config_value, get_llm_runtime_config
 
+        format_chinese = (
+            req.need_translate and req.target_language in {"chinese", "cantonese"}
+            and bool(get_config_value("replace_chinese_punctuation", True))
+        )
         if not identity_supplied:
             pipeline_identity = resolve_translation_pipeline_identity()
 
@@ -559,7 +585,20 @@ async def _run_subtitle(
                     on_cancel=cancel if callable(cancel) else None,
                 )
 
+        media_matches = matching_media(req.subtitle_file, req.media_file)
         if req.need_optimize:
+            if media_matches and req.media_file and get_config_value("source_language", "auto") in ("auto", "en"):
+                from app.api.transcribe import configured_models_dir
+
+                context.report(12, "正在检查断句处的逐词时间…")
+                try:
+                    await run_blocking(
+                        recover_source_timing, asr_data, req.media_file, configured_models_dir(),
+                        lambda: task_manager.is_cancelled(task_id),
+                    )
+                except Exception as exc:
+                    logger.warning("Optional subtitle alignment unavailable: %s", exc)
+                context.checkpoint()
             context.report(15, "Splitting subtitle segments...")
 
             def _on_split_progress(segments):
@@ -649,6 +688,18 @@ async def _run_subtitle(
 
         # Translate subtitles
         if req.need_translate:
+            from subforge.core.split.presentation import prepare_opening_presentations
+
+            presentation_issues: list[dict] = []
+            asr_data = prepare_opening_presentations(
+                asr_data, soft_max_words=max_word_count_english,
+                diagnostics=presentation_issues,
+            )
+            pipeline_warnings.extend(
+                "Opening introduction and vehicle presentation require review; "
+                "word timing or source-integrity constraints prevented safe separation."
+                for _ in presentation_issues[:1]
+            )
             context.report(65, "Translating subtitles...")
 
             # Map frontend language values to TargetLanguage enum
@@ -686,6 +737,7 @@ async def _run_subtitle(
                         asr_data,
                         result,
                         translated_indices,
+                        format_chinese=format_chinese,
                     )
                     pct = (
                         65 + int(25 * translate_count / len(asr_data.segments))
@@ -719,7 +771,8 @@ async def _run_subtitle(
                         model=llm_model,
                         target_language=target_lang,
                         custom_prompt=custom_prompt,
-                        use_cache=False,
+                        use_cache=True,
+                        reuse_document_context=True,
                         cache_namespace=pipeline_identity.cache_namespace,
                         llm_client=llm_client,
                     ),
@@ -737,10 +790,11 @@ async def _run_subtitle(
                 custom_prompt=custom_prompt,
                 is_reflect=req.need_reflect,
                 update_callback=_on_translate_progress,
-                use_cache=False,
+                use_cache=translator_type == TranslatorType.OPENAI,
                 cache_namespace=pipeline_identity.cache_namespace,
                 pipeline_identity=pipeline_identity,
                 translation_context=translation_context,
+                glossary_domain=req.glossary_domain,
                 max_word_count_cjk=max_word_count_cjk,
                 llm_client=llm_client,
                 azure_translator_key=get_config_value("azure_translator_key", ""),
@@ -758,9 +812,7 @@ async def _run_subtitle(
 
             context.report(95, "Validating bilingual subtitles...")
             validate_bilingual_result(asr_data, source_lock)
-            if req.target_language.lower() in {"chinese", "cantonese"} and bool(
-                get_config_value("replace_chinese_punctuation", True)
-            ):
+            if format_chinese:
                 context.report(96, "Finalizing subtitle formatting...")
                 asr_data.replace_chinese_translation_punctuation()
 
@@ -768,37 +820,29 @@ async def _run_subtitle(
         # atomic timing data, but add a small display tail and use high-confidence
         # VAD only when the matching source media is still available.
         context.report(96, "Refining subtitle timing...")
-        if req.media_file and not timing_speech_segments:
-            subtitle_stem = Path(req.subtitle_file).stem
-            for suffix in ("_processed", "_recovery"):
-                if subtitle_stem.endswith(suffix):
-                    subtitle_stem = subtitle_stem[: -len(suffix)]
-            if Path(req.media_file).stem == subtitle_stem:
-                try:
-                    from subforge.core.asr.audio_analysis import AudioAnalysisContext
-
-                    analysis = AudioAnalysisContext(req.media_file)
-
-                    def _analyze_timing():
-                        return (
-                            analysis.speech_segments(
-                                threshold=0.75,
-                                min_speech_ms=120,
-                                min_silence_ms=200,
-                                speech_pad_ms=0,
-                            ),
-                            len(analysis.audio_segment()),
-                        )
-
-                    timing_speech_segments, timing_media_duration_ms = await run_blocking(
-                        _analyze_timing
+        if req.media_file and media_matches and not timing_speech_segments:
+            try:
+                from subforge.core.asr.audio_analysis import AudioAnalysisContext
+                analysis = AudioAnalysisContext(req.media_file)
+                def _analyze_timing():
+                    return (
+                        analysis.speech_segments(
+                            threshold=0.75,
+                            min_speech_ms=120,
+                            min_silence_ms=200,
+                            speech_pad_ms=0,
+                        ),
+                        len(analysis.audio_segment()),
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Subtitle timing VAD failed for %s; using safe tail padding only: %s",
-                        req.media_file,
-                        exc,
-                    )
+                timing_speech_segments, timing_media_duration_ms = await run_blocking(
+                    _analyze_timing
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Subtitle timing VAD failed for %s; using safe tail padding only: %s",
+                    req.media_file,
+                    exc,
+                )
         asr_data.extend_sentence_tails_conservatively(
             timing_speech_segments,
             media_duration_ms=timing_media_duration_ms,
@@ -818,14 +862,15 @@ async def _run_subtitle(
 
         layout = SubtitleLayoutEnum.TRANSLATE_ON_TOP  # Chinese on top, English on bottom
         context.checkpoint()
-        await run_blocking(
-            lambda: asr_data.save(
-                str(output_path),
-                layout=layout,
-                speaker_style="none",
+        requested_output = output_path
+        output_path = await run_blocking(
+            lambda: asr_data.save_new_srt(
+                requested_output, numbered=not pipeline_identity.is_candidate,
+                layout=layout, speaker_style="none",
             )
         )
 
+        asr_data.save_timing_metadata(str(output_path), timing_speech_segments, timing_media_duration_ms)
         grant_path(str(output_path))
         context.report(99, "Updating subtitle editor...")
         final_preview = subtitle_preview_segments(asr_data)
@@ -846,6 +891,8 @@ async def _run_subtitle(
         }
         completion_result.update(web_metadata)
         completion_result.update(_translation_quality_metadata(translator))
+        if req.need_optimize:
+            _add_unresolved_units(completion_result, asr_data)
         if pipeline_identity.is_candidate:
             completion_result["pipeline"] = pipeline_identity.result_metadata()
             telemetry_path = _write_candidate_telemetry(
@@ -863,6 +910,7 @@ async def _run_subtitle(
         recovery_path = await _preserve_partial_result(
             asr_data, req, pipeline_identity,
             task_id=task_id, partial_srt_path=partial_srt_path,
+            format_chinese=format_chinese,
             timing_speech_segments=timing_speech_segments,
             timing_media_duration_ms=timing_media_duration_ms, warnings=pipeline_warnings,
         )
@@ -880,6 +928,7 @@ async def _run_subtitle(
         recovery_path = await _preserve_partial_result(
             asr_data, req, pipeline_identity,
             task_id=task_id, partial_srt_path=partial_srt_path,
+            format_chinese=format_chinese,
             timing_speech_segments=timing_speech_segments,
             timing_media_duration_ms=timing_media_duration_ms, warnings=pipeline_warnings,
         )

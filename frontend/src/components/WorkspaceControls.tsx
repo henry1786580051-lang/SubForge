@@ -28,6 +28,17 @@ export function Panel({
 }
 
 
+function SwitchTrack() {
+  return <span className="switch-track" aria-hidden="true"><span className="switch-thumb" /></span>;
+}
+
+export function SettingSwitch({label,checked,onChange,disabled}:{
+  label:string;checked:boolean;onChange:(value:boolean)=>void;disabled?:boolean;
+}) {
+  return <button type="button" className="setting-switch" role="switch" disabled={disabled}
+    aria-label={label} aria-checked={checked} onClick={()=>onChange(!checked)}><SwitchTrack/></button>;
+}
+
 export function ToggleLine({
   checked,
   description,
@@ -59,12 +70,7 @@ export function ToggleLine({
           <span id={descriptionId} className="mt-0.5 block text-[12px] leading-5 text-text-muted">{description}</span>
         )}
       </span>
-      <span className={`relative h-[22px] w-10 shrink-0 rounded-full transition ${checked ? "bg-accent" : "bg-black/10"}`}>
-        <span
-          className="toggle-thumb absolute left-[3px] top-[3px] h-4 w-4 rounded-full bg-white shadow-sm"
-          style={{ transform: `translateX(${checked ? 18 : 0}px)` }}
-        />
-      </span>
+      <SwitchTrack />
     </button>
   );
 }

@@ -1,44 +1,74 @@
 "use client";
 
 import { importSubtitleDocument } from "@/lib/documentOperations";
-import { hasUnsavedSubtitles } from "@/lib/subtitleEdits";
+import { sessionBridge, bindEditor, documentDirty, pendingEdit, saveDocument } from "@/lib/documentSession";
 
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useUiStore } from "@/store/uiStore";
+import { SpeakerPicker, Listen, useSpeakerChoices } from "./CueControls";
+import type { CueAudio } from "@/lib/useCueAudio";
+import type { Priority } from "@/lib/subtitleReview";
 import { Icon } from "@/components/Icon";
 import { useAppStore } from "@/store/appStore";
-import { subtitlesApi, filesApi, configApi } from "@/lib/api";
+import { subtitlesApi, filesApi, openNativeFile, revealSubtitle } from "@/lib/api";
 import type { TaskStarter } from "@/lib/useTaskMonitor";
+import { locateSubtitle, searchSubtitles, replaceSubtitleText, navigationShortcut, isTextComposition } from "@/lib/subtitleNavigation";
+import { useResizeHandle } from "@/lib/useResizeHandle";
 
 export function SubtitlePanel({
   startTask,
   focusRequest = null,
   checkFilter = null,
-  showPrompt = true,
-  showTranslateActions = true,
+  workspaceActions,
+  reviewIds = [], audio, reviewPriority,
 }: {
   startTask: TaskStarter;
   focusRequest?: { id: number; token: number } | null;
+  workspaceActions?: React.ReactNode;
+  reviewIds?: number[];
+  audio: CueAudio;
+  reviewPriority?: Priority;
   checkFilter?: { label: string; ids: number[]; reasons: Record<number, string>; onPrevious: () => void; onNext: () => void; onClear: () => void } | null;
-  showPrompt?: boolean;
-  showTranslateActions?: boolean;
 }) {
-  const { subtitles, commitSubtitles, subtitleHistory, undoSubtitleEdit, updateSubtitle, selectedIds, toggleSelect, selectAll, deselectAll, subtitleFile, videoFile, config, setError, isProcessing } = useAppStore();
+  const { subtitles, commitSubtitles, subtitleHistory, subtitleFuture, undoSubtitleEdit, redoSubtitleEdit, updateSubtitle, selectedIds, toggleSelect, selectAll, deselectAll, subtitleFile, videoFile, config, setError, isProcessing } = useAppStore();
+  const choices = useSpeakerChoices();
   const filterIds = checkFilter?.ids;
   const visibleSubtitles = useMemo(() => { const ids = filterIds ? new Set(filterIds) : null; return ids ? subtitles.filter((sub) => ids.has(sub.id)) : subtitles; }, [subtitles, filterIds]);
-  const { nativeToolbar, exportRequested, consumeExport } = useUiStore();
-  const unsaved = useAppStore(hasUnsavedSubtitles);
+  const { nativeToolbar, exportRequested, consumeExport, compactRows, setCompactRows, sourceShare, setSourceShare } = useUiStore();
+  const resize = useResizeHandle();
+  const revision = useAppStore((state) => state.subtitleDocumentRevision);
+  const [manualColumns, setManualColumns] = useState<number | null>(null);
+  const translatedCount = useMemo(() => subtitles.filter((cue) => cue.translated.trim()).length, [subtitles]);
+  const dual = translatedCount > 0 || manualColumns === revision;
+  const columnTemplate = `32px 42px 138px ${dual ? `minmax(0,${sourceShare}fr) minmax(0,${100-sourceShare}fr)` : "minmax(0,1fr)"}`;
+  const unsaved = useAppStore(documentDirty);
+  const recovered = useAppStore(s => s.recoveredDocument);
   const saving = useAppStore((state) => state.subtitleSaving);
   const loading = useAppStore((state) => state.documentLoading);
   const exportMenuRef = useRef<HTMLDivElement>(null);
-  const [editingCell, setEditingCell] = useState<{ id: number; field: "text" | "translated" } | null>(null);
+  const exportMenuAnchor = useRef<HTMLDivElement>(null);
+  const [editingCell, setEditingCell] = useState<{ id: number; field: "text" | "translated"; token: number } | null>(null);
   const [editValue, setEditValue] = useState("");
+  const editToken = useRef(0);
+  const editDraft = useRef<{ id: number; field: "text" | "translated"; token: number; value: string } | null>(null);
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
+  const [query, setQuery] = useState("");
+  const [jumpValue, setJumpValue] = useState("");
+  const [navigationMessage, setNavigationMessage] = useState("");
+  const [showReplace, setShowReplace] = useState(false);
+  const [replacement, setReplacement] = useState("");
+  const [replaceField, setReplaceField] = useState<"text" | "translated">("translated");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const jumpInputRef = useRef<HTMLInputElement>(null);
+  const matches = useMemo(() => searchSubtitles(subtitles, query), [subtitles, query]);
+  const matchIds = useMemo(() => new Set(matches), [matches]);
+  const [navigationRequest, setNavigationRequest] = useState<{ id: number; token: number } | null>(null);
+  const navigationToken = useRef(0);
+  const focusCue = useCallback((id: number) => setNavigationRequest({ id, token: ++navigationToken.current }), []);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; id: number | null } | null>(null);
   const [isTranslating, setIsTranslating] = useState(false);
-  const [promptExpanded, setPromptExpanded] = useState(false);
   const [focusedRowId, setFocusedRowId] = useState<number | null>(null);
-  const promptDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<number, HTMLTableRowElement>());
@@ -52,35 +82,93 @@ export function SubtitlePanel({
     measureElement: (element) => element.getBoundingClientRect().height,
     overscan: 8,
   });
-  useEffect(() => () => { if (promptDebounceRef.current) clearTimeout(promptDebounceRef.current); }, []);
 
   useEffect(() => {
-    if (!focusRequest) return;
-    const rowIndex = visibleSubtitles.findIndex((subtitle) => subtitle.id === focusRequest.id);
+    if (focusRequest) focusCue(focusRequest.id);
+  }, [focusRequest, focusCue]);
+  useEffect(() => {
+    if (!navigationRequest) return;
+    const rowIndex = visibleSubtitles.findIndex((subtitle) => subtitle.id === navigationRequest.id);
     if (rowIndex < 0) return;
     rowVirtualizer.scrollToIndex(rowIndex, { align: "center" });
-    setFocusedRowId(focusRequest.id);
+    setFocusedRowId(navigationRequest.id);
     let attempts = 0;
     let focusFrame = 0;
     const focusRow = () => {
-      const row = rowRefs.current.get(focusRequest.id);
+      const row = rowRefs.current.get(navigationRequest.id);
       if (row) {
-        row.focus({ preventScroll: true });
+        if (editDraft.current?.id === navigationRequest.id) editInputRef.current?.focus({ preventScroll: true });
+        else if (!document.activeElement?.closest(".workspace-inspector")) row.focus({ preventScroll: true });
         return;
       }
       attempts += 1;
       if (attempts < 12) focusFrame = window.requestAnimationFrame(focusRow);
     };
     focusFrame = window.requestAnimationFrame(focusRow);
-    const timer = window.setTimeout(() => setFocusedRowId(null), 2200);
     return () => {
       window.cancelAnimationFrame(focusFrame);
-      window.clearTimeout(timer);
     };
-  }, [focusRequest, rowVirtualizer, visibleSubtitles]);
+  }, [navigationRequest, rowVirtualizer, visibleSubtitles]);
 
-  const startEdit = useCallback((id: number, field: "text" | "translated", value: string) => { if (useAppStore.getState().isProcessing || useAppStore.getState().documentLoading) return; setEditingCell({ id, field }); setEditValue(value); }, []);
-  const commitEdit = useCallback(() => { if (!editingCell) return; updateSubtitle(editingCell.id, editingCell.field, editValue); setEditingCell(null); }, [editingCell, editValue, updateSubtitle]);
+  const commitEdit = useCallback((token?: number) => {
+    const draft = editDraft.current;
+    if (!draft || (token !== undefined && token !== draft.token)) return;
+    editDraft.current = null;
+    updateSubtitle(draft.id, draft.field, draft.value);
+    pendingEdit(null);
+    setEditingCell(null);
+  }, [updateSubtitle]);
+  useEffect(() => bindEditor(commitEdit), [commitEdit]);
+  const startEdit = useCallback((id: number, field: "text" | "translated", value: string) => {
+    if (useAppStore.getState().isProcessing || useAppStore.getState().documentLoading) return;
+    commitEdit();
+    const token = ++editToken.current;
+    editDraft.current = { id, field, value, token };
+    setEditingCell({ id, field, token }); setEditValue(value); setFocusedRowId(id);
+  }, [commitEdit]);
+  useEffect(() => {
+    const input = editInputRef.current;
+    if (input) { input.style.height = "auto"; input.style.height = `${input.scrollHeight}px`; }
+  }, [editValue, editingCell]);
+  const navigateMatch = useCallback((direction: number) => {
+    if (!matches.length) { setNavigationMessage(query.trim() ? "没有匹配的字幕" : "先输入要查找的文字"); return; }
+    const index = matches.indexOf(focusedRowId ?? -1);
+    const next = index < 0 ? (direction > 0 ? 0 : matches.length - 1) : (index + direction + matches.length) % matches.length;
+    if (checkFilter && !visibleSubtitles.some((sub) => sub.id === matches[next])) checkFilter.onClear();
+    focusCue(matches[next]);
+    setNavigationMessage("");
+  }, [matches, focusedRowId, query, focusCue, checkFilter, visibleSubtitles]);
+  const jumpToCue = () => {
+    const id = locateSubtitle(subtitles, jumpValue);
+    if (id === null) { setNavigationMessage("未找到该编号或时间码，例如 475 或 27:03.881"); return; }
+    if (!visibleSubtitles.some((sub) => sub.id === id)) { checkFilter?.onClear(); }
+    focusCue(id); setNavigationMessage("");
+  };
+  const replaceMatches = (all: boolean) => {
+    if (isProcessing || loading) return;
+    const id = focusedRowId && matchIds.has(focusedRowId) ? focusedRowId : matches[0];
+    const updated = replaceSubtitleText(subtitles, query, replacement, replaceField, all ? undefined : new Set(id ? [id] : []));
+    const changed = updated.filter((sub, i) => sub !== subtitles[i]).length;
+    if (changed) { commitSubtitles(updated); setNavigationMessage(`已替换 ${changed} 条字幕，可撤销`); }
+    else setNavigationMessage(`当前${replaceField === "translated" ? "译文" : "原文"}没有可替换内容`);
+  };
+  const editKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isTextComposition(event.nativeEvent)) return;
+    const draft = editDraft.current;
+    if (!draft) return;
+    if (event.key === "Escape") { event.preventDefault(); editDraft.current = null; pendingEdit(null); setEditingCell(null); focusCue(draft.id); }
+    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
+      event.preventDefault();
+      const index = visibleSubtitles.findIndex((sub) => sub.id === draft.id);
+      const direction = event.shiftKey ? -1 : 1;
+      const sameRow = dual && event.key === "Tab" && (direction > 0 ? draft.field === "text" : draft.field === "translated");
+      const next = visibleSubtitles[sameRow ? index : index + direction];
+      const field = dual && event.key === "Tab" ? (draft.field === "text" ? "translated" : "text") : draft.field;
+      commitEdit(draft.token);
+      if (next) { focusCue(next.id); startEdit(next.id, field, next[field]); }
+      else focusCue(draft.id);
+    }
+  };
 
   const deleteSelected = useCallback(() => {
     const ids = useAppStore.getState().selectedIds;
@@ -96,6 +184,7 @@ export function SubtitlePanel({
     const ids = useAppStore.getState().selectedIds;
     if (ids.size < 2) return;
     const selected = subtitles.filter((s) => ids.has(s.id));
+    if (selected.some((sub, index) => index > 0 && sub.id !== selected[index - 1].id + 1)) { setError("请选择连续字幕进行合并"); return; }
     const speakers = new Set(selected.map((s) => s.speaker || ""));
     if (speakers.size > 1) {
       setError("不能合并不同说话人的字幕");
@@ -122,7 +211,7 @@ export function SubtitlePanel({
     try {
       await startTask("subtitle", {
         subtitle_file: subtitleFile,
-        media_file: videoFile || undefined,
+        media_file: useAppStore.getState().reviewMedia || videoFile || undefined,
         target_language: config.targetLanguage,
         translator: config.translator,
         llm_provider: config.llmProvider,
@@ -136,7 +225,6 @@ export function SubtitlePanel({
   }, [subtitleFile, videoFile, config, startTask]);
 
   const translateAll = useCallback(() => runTranslation(false), [runTranslation]);
-  const retranslateAll = useCallback(() => runTranslation(config.needOptimize), [runTranslation, config.needOptimize]);
 
   const [exportFormat, setExportFormat] = useState<"srt" | "vtt" | "ass" | "txt" | "json">("srt");
   const [exportMode, setExportMode] = useState<"original" | "translated" | "bilingual">("bilingual");
@@ -144,6 +232,7 @@ export function SubtitlePanel({
   useEffect(() => {
     if (!exportRequested) return;
     consumeExport();
+    if (exportMenuAnchor.current?.closest("[inert]")) useUiStore.getState().setSubtitleInspector(null);
     // A native toolbar command opens this editor's existing export controls.
     setShowExportMenu(true);
   }, [exportRequested, consumeExport]);
@@ -181,6 +270,7 @@ export function SubtitlePanel({
           const base64 = (reader.result as string).split(",")[1];
           try {
             const result = await pywin.pywebview!.api!.save_file!(base64, defaultName);
+            if (result?.ok) useAppStore.getState().addToast(result.path ? "已导出到 " + result.path : "字幕已导出", "success");
             if (result && !result.ok && result.error) {
               useAppStore.getState().setError(`保存失败: ${result.error}`);
             }
@@ -206,54 +296,103 @@ export function SubtitlePanel({
       useAppStore.getState().setError(err instanceof Error ? err.message : "Export failed");
     }
   }, [subtitleFile, subtitles, exportFormat, exportMode, getExportFilename]);
-  const handleSave = useCallback(async () => {
-    if (!subtitleFile || useAppStore.getState().subtitleSaving || useAppStore.getState().documentLoading || isProcessing) return;
-    if (editingCell) {
-      updateSubtitle(editingCell.id, editingCell.field, editValue);
-      setEditingCell(null);
-    }
-    const snapshot = useAppStore.getState();
-    useAppStore.setState({ subtitleSaving: true });
+  const chooseSubtitle = async () => {
     try {
-      const result = await subtitlesApi.save(subtitleFile, snapshot.subtitles);
-      useAppStore.getState().markSubtitlesSaved(snapshot.subtitles, snapshot.subtitleDocumentRevision, result.file_path);
-      useAppStore.getState().addToast(result.file_path !== subtitleFile ? "字幕已保存为持久副本，文件路径可在文件名处查看" : "字幕已保存", "success");
-    } catch (err) { setError(err instanceof Error ? err.message : "字幕保存失败"); }
-    finally { useAppStore.setState({ subtitleSaving: false }); }
-  }, [subtitleFile, isProcessing, editingCell, editValue, updateSubtitle, setError]);
+      const selected = await openNativeFile("subtitle");
+      if (!selected.available) importInputRef.current?.click();
+      else if (selected.path) await importSubtitleDocument(() => subtitlesApi.load(selected.path!));
+    } catch (err) { setError(err instanceof Error ? err.message : "字幕导入失败"); }
+  };
+  const handleSave = useCallback(() => { void saveDocument(); }, []);
 
-  const handleContextMenu = useCallback((e: React.MouseEvent, id: number) => { e.preventDefault(); e.stopPropagation(); if (!selectedIds.has(id)) toggleSelect(id); setContextMenu({ x: e.clientX, y: e.clientY, id }); }, [selectedIds, toggleSelect]);
+  const handleContextMenu = (e: React.MouseEvent, id: number) => {
+    if (e.target instanceof HTMLElement && e.target.closest("textarea,select,input")) return;
+    e.preventDefault(); e.stopPropagation();
+    setFocusedRowId(id);
+    if (!selectedIds.has(id)) useAppStore.setState({selectedIds:new Set([id])});
+    const fallback = () => setContextMenu({ x:e.clientX, y:e.clientY, id });
+    const native = sessionBridge();
+    if (native?.subtitle_menu) void native.subtitle_menu().catch(fallback);
+    else fallback();
+  };
+  useEffect(()=>{
+    const command = (e:Event)=>{
+      const key = (e as CustomEvent<string>).detail;
+      const row = visibleSubtitles.find(c=>c.id===focusedRowId) ?? visibleSubtitles[0];
+      switch (key) {
+        case "listen": if (row) void audio.play(row); break;
+        case "edit": if (row) startEdit(row.id,"text",row.text); break;
+        case "merge": mergeSelected(); break;
+        case "delete": deleteSelected(); break;
+        case "find": searchInputRef.current?.select(); break;
+        case "jump": jumpInputRef.current?.select(); break;
+        case "replace": setShowReplace(true); searchInputRef.current?.select(); break;
+        case "split": case "translate": case "review": {
+          const action = document.querySelector<HTMLButtonElement>('[data-command="'+key+'"]');
+          if (action?.getAttribute("aria-expanded")!=="true") action?.click();
+          break;
+        }
+      }
+    };
+    window.addEventListener("subforge:editor",command);
+    return () => window.removeEventListener("subforge:editor",command);
+  },[visibleSubtitles, focusedRowId, audio, startEdit, mergeSelected, deleteSelected]);
+  const exportReturn = useRef<HTMLElement | null>(null);
+  useEffect(()=>{
+    if (!showExportMenu) return;
+    exportReturn.current = document.activeElement instanceof HTMLElement && document.activeElement!==document.body ? document.activeElement : null;
+    exportMenuRef.current?.querySelector<HTMLElement>("button:not(:disabled),select")?.focus();
+  },[showExportMenu]);
+  const returnToDocument = () => {
+    const target = exportReturn.current;
+    requestAnimationFrame(()=>{
+      if (target?.isConnected) target.focus();
+      else if (visibleSubtitles.length) focusCue(focusedRowId ?? visibleSubtitles[0].id);
+    });
+  };
 
   useEffect(() => { const close = () => { setContextMenu(null); setShowExportMenu(false); }; window.addEventListener("click", close); return () => window.removeEventListener("click", close); }, []);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); void handleSave(); return; }
+      if (isTextComposition(e) || exportMenuAnchor.current?.closest("[inert]")) return;
+      if (e.key === "Escape") { setShowReplace(false); setContextMenu(null); setShowExportMenu(false); }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (e.shiftKey) void saveDocument(true); else handleSave(); return; }
+      const action = navigationShortcut(e);
+      if (action === "find" || action === "jump") { e.preventDefault(); (action === "find" ? searchInputRef : jumpInputRef).current?.focus(); return; }
+      if (action === "next" || action === "previous") { e.preventDefault(); navigateMatch(action === "next" ? 1 : -1); return; }
       if (editingCell || (e.target instanceof HTMLElement && (e.target.closest("input, textarea, select, [contenteditable=true]")))) return;
       if (useAppStore.getState().isProcessing || useAppStore.getState().documentLoading) return;
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z") { e.preventDefault(); undoSubtitleEdit(); }
-      if (e.key === "Delete") { e.preventDefault(); deleteSelected(); }
-      if ((e.metaKey || e.ctrlKey) && e.key === "m") { e.preventDefault(); mergeSelected(); }
+      if (action === "undo" || action === "redo") { e.preventDefault(); (action === "undo" ? undoSubtitleEdit : redoSubtitleEdit)(); }
+      if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelected(); }
+      if (action === "merge") { e.preventDefault(); mergeSelected(); }
       if ((e.metaKey || e.ctrlKey) && e.key === "t") { e.preventDefault(); translateAll(); }
       if ((e.metaKey || e.ctrlKey) && e.key === "a" && !(e.target instanceof HTMLInputElement)) { e.preventDefault(); selectAll(); }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [editingCell, deleteSelected, mergeSelected, translateAll, selectAll, handleSave, undoSubtitleEdit]);
+  }, [editingCell, deleteSelected, mergeSelected, translateAll, selectAll, handleSave, undoSubtitleEdit, redoSubtitleEdit, navigateMatch]);
 
   const allSelected = subtitles.length > 0 && selectedIds.size === subtitles.length;
 
   return (
-    <div className="subtitle-editor flex flex-col h-full bg-surface relative">
-      {/* Header */}
-      <div className="editor-toolbar flex items-center justify-between px-4 py-3 border-b border-border">
-        <div className="flex items-center gap-3">
-          <h2 className="text-[13px] font-medium text-text-primary">字幕编辑</h2>
-          {subtitles.length > 0 && <span className="text-[11px] text-text-muted bg-[rgba(0,0,0,0.04)] px-2 py-0.5 rounded-full">{subtitles.length} 条</span>}
-          {selectedIds.size > 0 && <span className="text-[11px] text-accent bg-accent-dim px-2 py-0.5 rounded-full font-medium">已选 {selectedIds.size}</span>}
+    <div className={`subtitle-editor ${compactRows ? "compact-rows" : ""} flex flex-col h-full bg-surface relative`}>
+      <div className="editor-toolbar">
+        <div className="doc-title">
+          <button disabled={!subtitleFile || recovered} title={recovered ? "首次保存会选择新位置" : subtitleFile ? "在访达中显示 · " + subtitleFile : "字幕编辑"}
+            aria-label={recovered ? "未保存的恢复稿" : subtitleFile ? "显示文件位置" : "字幕编辑"} onClick={() => {
+              if (subtitleFile) void revealSubtitle(subtitleFile).catch((err: Error) => setError(err.message));
+            }}>
+            <Icon icon="solar:document-text-linear" width={17} />
+            <strong>{subtitleFile?.split(/[\\/]/).pop() || "字幕编辑"}</strong>
+          </button>
+          <span className={unsaved || editingCell ? "document-unsaved" : "editor-save-state"} role="status">
+            {loading ? "读取中" : saving ? "保存中" : editingCell ? "编辑中" : unsaved ? "未保存" : subtitleFile ? "已保存" : ""}
+          </span>
         </div>
-        <div className="flex items-center gap-1.5">
-          <button type="button" onClick={() => importInputRef.current?.click()} className="px-2.5 py-1.5 text-[12px] rounded-md text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-all border border-border cursor-pointer btn-press">导入</button>
+        <div className="editor-document-actions">
+          {workspaceActions}
+          {!nativeToolbar && <button type="button" onClick={chooseSubtitle} title="导入字幕" aria-label="导入字幕" className="doc-open"><Icon icon="solar:folder-open-linear" width={17} /></button>}
             <input ref={importInputRef} type="file" accept=".srt,.vtt,.ass" className="hidden" onChange={(e) => {
               const file = e.target.files?.[0];
               e.target.value = "";
@@ -262,17 +401,15 @@ export function SubtitlePanel({
                 return subtitlesApi.load(uploaded.file_path);
               }).catch((err) => setError(err instanceof Error ? err.message : "字幕导入失败"));
             }} />
-          <button disabled={!subtitleFile || saving || loading || isProcessing} onClick={handleSave}
-            className="px-2.5 py-1.5 text-[12px] rounded-md text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-all border border-border disabled:opacity-30 disabled:cursor-not-allowed btn-press">
-            {saving ? "保存中…" : "保存"}
-          </button>
-          <div className="relative">
-            <button hidden={nativeToolbar} aria-expanded={showExportMenu} disabled={!subtitleFile} onClick={(e) => { e.stopPropagation(); setShowExportMenu(!showExportMenu); }}
-              className="px-2.5 py-1.5 text-[12px] rounded-md bg-accent-dim text-accent hover:bg-accent/15 transition-all font-medium disabled:opacity-30 disabled:cursor-not-allowed btn-press">
-              导出
-            </button>
+          <button type="button" disabled={!subtitleFile || saving || loading || isProcessing || (!unsaved && !editingCell)} onClick={handleSave}
+            title="保存字幕 ⌘S" className="save-action" data-changed={unsaved || !!editingCell}>{recovered ? "另存为…" : "保存"}</button>
+          <div className="relative" ref={exportMenuAnchor}>
+            {!nativeToolbar && <button className="export-action" aria-expanded={showExportMenu} disabled={!subtitleFile || loading || isProcessing}
+              onClick={(e) => { e.stopPropagation(); setShowExportMenu(!showExportMenu); }}>
+              <Icon icon="solar:export-linear" width={15} />导出
+            </button>}
             {showExportMenu && (
-              <div ref={exportMenuRef} role="dialog" aria-label="导出字幕" onKeyDown={(event) => { if (event.key === "Escape") { setShowExportMenu(false); event.stopPropagation(); } }} onClick={(e) => e.stopPropagation()} className={`export-popover glass-surface ${nativeToolbar ? "native-export" : ""}`}>
+              <div ref={exportMenuRef} role="dialog" aria-label="导出字幕" onKeyDown={(event) => { if (event.key === "Escape") { setShowExportMenu(false); returnToDocument(); event.stopPropagation(); } }} onClick={(e) => e.stopPropagation()} className={`export-popover glass-surface ${nativeToolbar ? "native-export" : ""}`}>
                 <div className="flex items-center justify-between"><strong className="text-[13px] font-medium">导出字幕</strong><button aria-label="关闭导出选项" className="popover-close" onClick={() => setShowExportMenu(false)}><Icon icon="solar:close-circle-linear" width={18} /></button></div>
                 {/* Format */}
                 <div>
@@ -318,68 +455,39 @@ export function SubtitlePanel({
         </div>
       </div>
 
-      {subtitleFile && <div className="editor-document-status">
-        <span className="editor-document-name" title={subtitleFile}>{subtitleFile.split(/[\\/]/).pop()}</span>
-        <span role="status" className={unsaved ? "document-unsaved" : ""}>{loading ? "正在读取字幕…" : isProcessing ? "任务处理中" : saving ? "正在保存…" : unsaved ? "有未保存的修改" : "与文件一致"}</span>
+      {!!subtitles.length && <div className="editor-navigation" aria-label="查找和跳转字幕">
+        <div className="edit-history">
+          <button aria-label="撤销" title="撤销 ⌘Z" onClick={undoSubtitleEdit} disabled={isProcessing || !subtitleHistory.length}><Icon icon="solar:undo-left-linear" width={17} /></button>
+          <button aria-label="重做" title="重做 ⇧⌘Z" onClick={redoSubtitleEdit} disabled={isProcessing || !subtitleFuture.length}><Icon icon="solar:undo-right-linear" width={17} /></button>
+        </div>
+        <div className="editor-search">
+          <Icon icon="solar:magnifier-linear" width={16} />
+          <input ref={searchInputRef} type="search" value={query} aria-label="搜索字幕" placeholder={dual ? "搜索原文或译文" : "搜索原文"} onChange={(event) => { setQuery(event.target.value); setNavigationMessage(""); }} onKeyDown={(event) => { if (event.key === "Enter" && !isTextComposition(event.nativeEvent)) { event.preventDefault(); navigateMatch(event.shiftKey ? -1 : 1); } }} />
+          {!query && <kbd>⌘F</kbd>}
+          <span aria-live="polite">{query.trim() ? `${matches.length} 条匹配` : ""}</span>
+          <button disabled={!matches.length} onClick={() => navigateMatch(-1)} aria-label="上一条搜索结果">↑</button>
+          <button disabled={!matches.length} onClick={() => navigateMatch(1)} aria-label="下一条搜索结果">↓</button>
+          <button aria-expanded={showReplace} onClick={() => { if (!dual) setReplaceField("text"); setShowReplace(!showReplace); }}>替换</button>
+        </div>
+        <form className="editor-jump" onSubmit={(event) => { event.preventDefault(); jumpToCue(); }}>
+          <input ref={jumpInputRef} value={jumpValue} aria-label="字幕编号或时间码" placeholder="编号或时间码" onChange={(event) => setJumpValue(event.target.value)} />
+          {!jumpValue && <kbd>⌘J</kbd>}
+          <button type="submit">跳转</button>
+        </form>
+        {!translatedCount && <button className="editor-density" aria-pressed={dual} title="手动编辑译文" onClick={() => setManualColumns(dual ? null : revision)}>双栏</button>}
+        <button className="editor-density" title="切换行距" aria-label="紧凑行距" aria-pressed={compactRows} onClick={() => setCompactRows(!compactRows)}><Icon icon="solar:align-vertical-spacing-linear" width={16}/>{compactRows ? "紧凑" : "舒适"}</button>
       </div>}
-
-      {/* Toolbar */}
-      {subtitles.length > 0 && (
-        <div className="flex items-center gap-0.5 px-3 py-1.5 border-b border-border bg-[rgba(0,0,0,0.01)]">
-          <button onClick={undoSubtitleEdit} disabled={isProcessing || !subtitleHistory.length} className="px-2 py-1 text-[12px] rounded text-text-secondary hover:bg-surface-hover disabled:opacity-30" title="撤销编辑 (⌘Z)">撤销</button>
-          <button onClick={allSelected ? deselectAll : selectAll} className="p-1.5 rounded text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all btn-press" aria-label="全选字幕" title="全选 (⌘A)">
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" /></svg>
-          </button>
-          <div className="w-px h-3.5 bg-border mx-1" />
-          <button onClick={deleteSelected} disabled={isProcessing || selectedIds.size === 0} className="p-1.5 rounded text-text-muted hover:text-red-500 hover:bg-red-50 transition-all disabled:opacity-30 btn-press" aria-label="删除选中" title="删除选中 (Delete)">
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-          </button>
-          <button onClick={mergeSelected} disabled={isProcessing || selectedIds.size < 2} className="p-1.5 rounded text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all disabled:opacity-30 btn-press" aria-label="合并选中" title="合并选中 (⌘M)">
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" /></svg>
-          </button>
-          <div className="w-px h-3.5 bg-border mx-1" />
-          {showTranslateActions && (
-            <>
-              <button onClick={translateAll} disabled={!subtitleFile || isTranslating || isProcessing} className="px-2 py-1 text-[12px] rounded text-text-muted hover:text-accent hover:bg-accent-dim transition-all disabled:opacity-30 btn-press" title="翻译全部 (⌘T)">
-                {isTranslating ? "翻译中..." : "翻译全部"}
-              </button>
-              <button onClick={retranslateAll} disabled={isTranslating || isProcessing} className="px-2 py-1 text-[12px] rounded text-text-muted hover:text-accent hover:bg-accent-dim transition-all disabled:opacity-30 btn-press">
-                重新翻译全部
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Custom prompt */}
-      {showPrompt && config.needOptimize && (
-        <div className="border-b border-border">
-          <button onClick={() => setPromptExpanded(!promptExpanded)} className="w-full flex items-center gap-2 px-4 py-2 text-[12px] text-text-muted hover:text-text-secondary hover:bg-[rgba(0,0,0,0.02)] transition-all">
-            <svg className={`w-3 h-3 transition-transform ${promptExpanded ? "rotate-90" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" /></svg>
-            <span>自定义优化提示词</span>
-            {config.customPrompt && <span className="text-[10px] text-accent bg-accent-dim px-1.5 py-0.5 rounded-full">已设置</span>}
-          </button>
-          {promptExpanded && (
-            <div className="px-4 pb-3">
-              <textarea
-                value={config.customPrompt || ""}
-                onChange={(e) => {
-                  useAppStore.getState().setConfig({ customPrompt: e.target.value });
-                  if (promptDebounceRef.current) clearTimeout(promptDebounceRef.current);
-                  promptDebounceRef.current = setTimeout(() => { configApi.update("custom_prompt", e.target.value); }, 500);
-                }}
-                placeholder="输入自定义提示词，用于指导字幕优化和翻译..."
-                className="w-full h-28 text-[13px] text-text-primary bg-surface border border-border rounded-lg p-3 resize-none focus:outline-none focus:border-accent transition-colors placeholder:text-text-muted"
-              />
-              <p className="text-[11px] text-text-muted mt-1.5">提示词将用于指导 LLM 优化和翻译字幕内容</p>
-            </div>
-          )}
-        </div>
-      )}
+      {showReplace && <div className="editor-replace">
+        <input aria-label="替换为" placeholder="替换为（按文字匹配）" value={replacement} onChange={(event) => setReplacement(event.target.value)} />
+        <select aria-label="替换范围" value={replaceField} onChange={(event) => setReplaceField(event.target.value as typeof replaceField)}><option value="translated">仅译文</option><option value="text">仅原文</option></select>
+        <button disabled={isProcessing || loading || !matches.length} onClick={() => replaceMatches(false)}>替换当前</button>
+        <button disabled={isProcessing || loading || !matches.length} onClick={() => replaceMatches(true)}>全部替换</button>
+      </div>}
+      {navigationMessage && <p className="editor-navigation-message" role="status">{navigationMessage}</p>}
 
       {/* Context menu */}
       {contextMenu && (
-        <div className="fixed bg-surface border border-border rounded-lg z-50 py-1 min-w-[140px] shadow-md" style={{ left: contextMenu.x, top: contextMenu.y }}>
+        <div className="fixed bg-surface border border-border rounded-lg z-50 py-1 min-w-[140px] shadow-md" style={{ left: Math.min(contextMenu.x, window.innerWidth - 160), top: Math.min(contextMenu.y, window.innerHeight - 172) }}>
           <button onClick={() => { deleteSelected(); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left text-[12px] text-text-secondary hover:text-red-600 hover:bg-red-50 flex items-center gap-2">
             <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
             删除
@@ -417,14 +525,19 @@ export function SubtitlePanel({
             <p className="text-[13px] text-text-muted">导入字幕即可编辑，或先从视频中转录。</p><button className="toolbar-button mt-5" onClick={() => useAppStore.getState().setStep("import")}>导入素材</button>
           </div>
         ) : (
-          <table className="subtitle-table grid w-full text-[15px] leading-6">
+          <table aria-label={dual ? "双语字幕" : "原文字幕"} aria-rowcount={subtitles.length + 1} className="subtitle-table grid w-full text-[15px] leading-6">
             <thead className="sticky top-0 z-10 grid">
-              <tr className="grid grid-cols-[32px_36px_132px_minmax(0,1fr)_minmax(0,1fr)] bg-surface border-b border-border">
+              <tr style={{ gridTemplateColumns: columnTemplate }} className="grid bg-surface border-b border-border">
                 <th className="text-left px-3 py-2 text-[11px] text-text-muted font-medium w-10"><input type="checkbox" checked={checkFilter ? visibleSubtitles.length > 0 && visibleSubtitles.every((sub) => selectedIds.has(sub.id)) : allSelected} onChange={() => { if (checkFilter) { const ids = visibleSubtitles.map((sub) => sub.id); const clear = ids.every((id) => selectedIds.has(id)); ids.forEach((id) => { if (selectedIds.has(id) === clear) toggleSelect(id); }); } else { (allSelected ? deselectAll : selectAll)(); } }} aria-label="选择字幕" className="accent-accent w-3.5 h-3.5" /></th>
                 <th className="text-left px-3 py-2 text-[11px] text-text-muted font-medium w-10">#</th>
                 <th className="text-left px-3 py-2 text-[11px] text-text-muted font-medium w-36">时间</th>
-                <th className="text-left px-3 py-2 text-[11px] text-text-muted font-medium">原文</th>
-                <th className="text-left px-3 py-2 text-[11px] text-text-muted font-medium">译文</th>
+                <th className="editor-source-heading text-left px-3 py-2 text-[11px] text-text-muted font-medium">原文
+                  {dual && <span role="separator" aria-label="调整原文与译文列宽" aria-orientation="vertical" aria-valuemin={25} aria-valuemax={75} aria-valuenow={Math.round(sourceShare)} tabIndex={0}
+                    onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
+                    onPointerDown={(event) => resize(event, (delta) => setSourceShare(sourceShare + delta / Math.max(100, (tableScrollRef.current?.clientWidth || 700) - 212) * 100))}
+                    onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); setSourceShare(sourceShare + (event.key === "ArrowLeft" ? -3 : 3)); } }} />}
+                </th>
+                {dual && <th className="text-left px-3 py-2 text-[11px] text-text-muted font-medium">译文</th>}
               </tr>
             </thead>
             <tbody
@@ -446,49 +559,78 @@ export function SubtitlePanel({
                       rowRefs.current.delete(sub.id);
                     }
                   }}
-                  tabIndex={-1}
-                  className={`subtitle-row group absolute left-0 top-0 grid w-full grid-cols-[32px_36px_132px_minmax(0,1fr)_minmax(0,1fr)] cursor-pointer transition-[background-color,box-shadow] duration-300 focus:outline-none ${selectedIds.has(sub.id) ? "selected" : ""} ${
+                  tabIndex={focusedRowId === sub.id || (!focusedRowId && idx === 0) ? 0 : -1}
+                  onFocus={()=>setFocusedRowId(sub.id)}
+                  aria-keyshortcuts="Space Shift+Space ArrowUp ArrowDown Enter F2"
+                  data-editing={editingCell?.id === sub.id || undefined}
+                  data-review={reviewIds.includes(sub.id) ? reviewPriority : undefined}
+                  data-playing={audio.playing === sub.id || undefined}
+                  data-audible={audio.playing === sub.id && !!audio.duration || undefined}
+                  aria-rowindex={checkFilter ? subtitles.findIndex((item) => item.id === sub.id) + 2 : idx + 2}
+                  aria-selected={selectedIds.has(sub.id)}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (isTextComposition(event.nativeEvent)) return;
+                    if (event.key === " ") {
+                      event.preventDefault();
+                      if (!event.repeat) { if (event.shiftKey) toggleSelect(sub.id); else void audio.play(sub); }
+                    }
+                    if (event.key === "ArrowLeft" || (event.key === "ArrowRight" && dual)) {
+                      event.preventDefault();
+                      const field = event.key==="ArrowLeft" ? "text" : "translated";
+                      startEdit(sub.id,field,sub[field]);
+                    }
+                    if (event.key === "F2") {
+                      event.preventDefault();
+                      event.currentTarget.querySelector("select")?.focus();
+                    }
+                    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                      event.preventDefault(); const next = visibleSubtitles[idx + (event.key === "ArrowDown" ? 1 : -1)]; if (next) focusCue(next.id);
+                    }
+                    if (event.key === "Enter") { event.preventDefault(); startEdit(sub.id, dual ? "translated" : "text", dual ? sub.translated : sub.text); }
+                  }}
+                  className={`subtitle-row group absolute left-0 top-0 grid w-full  cursor-pointer transition-[background-color,box-shadow] duration-300 focus:outline-none ${selectedIds.has(sub.id) ? "selected" : ""} ${
                     focusedRowId === sub.id
-                      ? "bg-amber-50 shadow-[inset_3px_0_0_#d97706]"
+                      ? "editor-focused-row"
                       : idx % 2 === 0
                         ? ""
                         : "bg-[rgba(0,0,0,0.015)]"
                   }`}
-                  style={{ transform: `translateY(${virtualRow.start}px)` }}
-                  onClick={() => toggleSelect(sub.id)} onContextMenu={(e) => handleContextMenu(e, sub.id)}>
+                  style={{ transform: `translateY(${virtualRow.start}px)`, gridTemplateColumns: columnTemplate,
+                    ...(audio.playing===sub.id ? {"--play-duration":audio.duration+"s"} : {}) }}
+                  onClick={(event) => { if (event.target instanceof HTMLElement && !event.target.closest("input,button,select,textarea,label")) event.currentTarget.focus({preventScroll:true}); setFocusedRowId(sub.id); if (event.metaKey || event.ctrlKey) toggleSelect(sub.id); }} onContextMenu={(e) => handleContextMenu(e, sub.id)}>
                   <td className="px-3 py-2 border-b border-[rgba(0,0,0,0.04)]">
-                    <input type="checkbox" checked={selectedIds.has(sub.id)} onChange={() => toggleSelect(sub.id)} onClick={(e) => e.stopPropagation()} aria-label="选择字幕" className="accent-accent w-3.5 h-3.5" />
+                    <input type="checkbox" tabIndex={-1} checked={selectedIds.has(sub.id)} onChange={() => toggleSelect(sub.id)} onClick={(e) => e.stopPropagation()} aria-label={`选择字幕 ${sub.id}`} className="accent-accent w-3.5 h-3.5" />
                   </td>
                   <td className="px-3 py-2 text-[12px] text-text-muted font-mono border-b border-[rgba(0,0,0,0.04)]">{sub.id}</td>
                   <td className="min-w-0 overflow-hidden px-3 py-2 border-b border-[rgba(0,0,0,0.04)]">
-                    <div className="flex flex-col gap-0.5 leading-tight">
+                    <div className="cue-times">
+                      <Listen inTable cue={sub} audio={audio}/>
+                      <div className="flex flex-col gap-0.5 leading-tight">
                       <span className="text-[12px] text-text-muted font-mono">{sub.start}</span>
-                      <span className="text-[12px] text-text-muted font-mono">&rarr; {sub.end}</span>
+                      <span className="text-[12px] text-text-muted font-mono">{sub.end}</span>
+                      </div>
                     </div>
                   </td>
-                  <td className="min-w-0 overflow-hidden px-3 py-2 border-b border-[rgba(0,0,0,0.04)]" tabIndex={isProcessing ? -1 : 0} aria-label={`字幕 ${sub.id} 原文，按回车编辑`} onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); startEdit(sub.id, "text", sub.text); } }} onDoubleClick={(e) => { e.stopPropagation(); startEdit(sub.id, "text", sub.text); }}>
+                  <td className="min-w-0 overflow-hidden px-3 py-2 border-b border-[rgba(0,0,0,0.04)]" tabIndex={-1} aria-label={`字幕 ${sub.id} 原文，按回车编辑`} onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); startEdit(sub.id, "text", sub.text); } }} onDoubleClick={(e) => { e.stopPropagation(); startEdit(sub.id, "text", sub.text); }}>
                     {editingCell?.id === sub.id && editingCell?.field === "text" ? (
-                      <input autoFocus aria-label={`编辑字幕 ${sub.id} 原文`} className="inline-edit text-text-primary" value={editValue} onChange={(e) => setEditValue(e.target.value)} onBlur={commitEdit} onKeyDown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") setEditingCell(null); }} onClick={(e) => e.stopPropagation()} />
+                      <textarea ref={editInputRef} autoFocus rows={1} aria-label={`编辑字幕 ${sub.id} 原文`} className="inline-edit text-text-primary" value={editValue} onChange={(e) => { setEditValue(e.target.value); if (editDraft.current) { editDraft.current.value = e.target.value; pendingEdit(editDraft.current); } }} onBlur={() => commitEdit(editingCell.token)} onKeyDown={editKeyDown} onClick={(e) => e.stopPropagation()} />
                     ) : (
                       <span className="flex items-start gap-2 text-text-primary group-hover:text-text-primary transition-colors">
-                        {sub.speaker && (
-                          <span className="mt-0.5 shrink-0 rounded bg-accent-dim px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent" title={sub.speaker}>
-                            {formatSpeakerLabel(sub.speaker)}
-                          </span>
-                        )}
-                        <span className="min-w-0 break-words">{sub.text}</span>
+                        {sub.speaker && <SpeakerPicker inTable cue={sub} choices={choices} />}
+                        <span className="min-w-0 break-words whitespace-pre-wrap"><HighlightedText text={sub.text} query={query} /></span>
                       </span>
                     )}
                   </td>
-                  <td className="min-w-0 overflow-hidden px-3 py-2 border-b border-[rgba(0,0,0,0.04)]" tabIndex={isProcessing ? -1 : 0} aria-label={`字幕 ${sub.id} 译文，按回车编辑`} onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); startEdit(sub.id, "translated", sub.translated); } }} onDoubleClick={(e) => { e.stopPropagation(); startEdit(sub.id, "translated", sub.translated); }}>
+                  {dual && <td className="min-w-0 overflow-hidden px-3 py-2 border-b border-[rgba(0,0,0,0.04)]" tabIndex={-1} aria-label={`字幕 ${sub.id} 译文，按回车编辑`} onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); startEdit(sub.id, "translated", sub.translated); } }} onDoubleClick={(e) => { e.stopPropagation(); startEdit(sub.id, "translated", sub.translated); }}>
                     {editingCell?.id === sub.id && editingCell?.field === "translated" ? (
-                      <input autoFocus aria-label={`编辑字幕 ${sub.id} 译文`} className="inline-edit text-accent" value={editValue} onChange={(e) => setEditValue(e.target.value)} onBlur={commitEdit} onKeyDown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") setEditingCell(null); }} onClick={(e) => e.stopPropagation()} />
+                      <textarea ref={editInputRef} autoFocus rows={1} aria-label={`编辑字幕 ${sub.id} 译文`} className="inline-edit text-accent" value={editValue} onChange={(e) => { setEditValue(e.target.value); if (editDraft.current) { editDraft.current.value = e.target.value; pendingEdit(editDraft.current); } }} onBlur={() => commitEdit(editingCell.token)} onKeyDown={editKeyDown} onClick={(e) => e.stopPropagation()} />
                     ) : (
-                      <span className="block min-w-0 break-words text-text-primary transition-colors">
-                        {sub.translated.trim() || <span className="text-text-muted text-[13px]">待翻译</span>}
+                      <span className="block min-w-0 break-words whitespace-pre-wrap text-text-primary transition-colors">
+                        {sub.translated.trim() ? <HighlightedText text={sub.translated} query={query} /> : <span className="text-text-muted text-[13px]">待翻译</span>}
                       </span>
                     )}
-                  </td>
+                  </td>}
                 </tr>
                 );
               })}
@@ -507,12 +649,16 @@ export function SubtitlePanel({
         <div className="flex items-center justify-between subtitle-status px-4 py-2 border-t border-border bg-[rgba(0,0,0,0.015)]">
           <div className="flex items-center gap-3">
             <span className="text-[11px] text-text-muted">{subtitles.length} 条字幕</span>
-            <span className="text-[11px] text-text-muted">{subtitles.filter((s) => s.translated.trim()).length} 已翻译</span>
+            {dual && <span>{translatedCount} 已翻译</span>}
+            <button className="attach-sound" title={audio.media || "选择与字幕时间轴对应的音视频文件"} onClick={() => void audio.attach()}>
+              <Icon icon="solar:headphones-round-linear" width={14} />{audio.media ? "更换原声" : "关联原声"}
+            </button>
+            {subtitleFile && !recovered && <button title={subtitleFile} onClick={() => void revealSubtitle(subtitleFile).catch((err: Error) => setError(err.message))}>显示文件位置</button>}
           </div>
           <div className="flex items-center gap-4">
-            <span className="text-[11px] text-text-muted">Delete 删除 · ⌘M 合并 · ⌘T 翻译 · 双击文字编辑</span>
+            <span className="text-[11px] text-text-muted">空格 回听　⇧空格 选择　↩ 编辑　⇧↩ 换行</span>
             <div className="flex items-center gap-2">
-              {subtitles.every((s) => s.translated.trim()) ? (
+              {!dual ? <span>原文</span> : translatedCount === subtitles.length ? (
                 <><span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /><span className="text-[11px] text-emerald-600">译文已填满</span></>
               ) : (
                 <><span className="w-1.5 h-1.5 rounded-full bg-amber-400" /><span className="text-[11px] text-text-muted">待翻译</span></>
@@ -525,7 +671,10 @@ export function SubtitlePanel({
   );
 }
 
-function formatSpeakerLabel(speaker: string): string {
-  const match = speaker.match(/(\d+)\s*$/);
-  return match ? `S${match[1]}` : speaker;
+function HighlightedText({ text, query }: { text: string; query: string }) {
+  const needle = query.trim();
+  if (!needle) return text;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.split(new RegExp(`(${escaped})`, "gi")).map((part, index) => index % 2
+    ? <mark key={index}>{part}</mark> : part);
 }

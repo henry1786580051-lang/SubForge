@@ -7,7 +7,7 @@ def test_project_chinese_boundary_audit_has_closed_registry_and_call_flow() -> N
     payload = audit_chinese_boundary_file(Path("subforge/core/translate/llm_translator.py"))
 
     assert payload["registered_definition_count"] == 83
-    assert payload["literal_message_site_count"] == 114
+    assert payload["literal_message_site_count"] == 115
     assert payload["emitted_message_count"] == 83
     assert payload["function_message_site_counts"] == {
         "_source_boundary_signal": 7,
@@ -30,7 +30,7 @@ def test_project_chinese_boundary_audit_has_closed_registry_and_call_flow() -> N
         "subject_attachment.detect_subject_attachment_boundary": 6,
         "subject_nominal_completion.detect_subject_nominal_completion_boundary": 3,
         "source_units.detect_source_unit_boundary": 1,
-        "structural_tail.detect_structural_tail_boundary": 5,
+        "structural_tail.detect_structural_tail_boundary": 6,
         "surface_fluency.detect_surface_fluency_boundary": 13,
         "temporal_locative_attachment.detect_temporal_locative_attachment_boundary": 4,
         "terminal_tokens.detect_terminal_token_boundary": 4,
@@ -51,11 +51,11 @@ def test_project_chinese_boundary_audit_has_closed_registry_and_call_flow() -> N
     assert payload["diagnostic_adapter_call_count"] == 1
     assert (
         payload["inventory_sha256"]
-        == "bfb6a707626d573dde0de78591d8cfb86b4288951139770a2e93ca09cbd7aef0"
+        == "bfdbf213ed5a5253ca8bd6a66464c9039c77ddf8bd348600c4333431f153cd0c"
     )
     assert (
         payload["layout_sha256"]
-        == "10536d3678787201ac20dfc7fb239dea3e2de25299e7dc7e4cb95f6cb9ef4dc1"
+        == "a0994592868eb767a0b02e7ecb7ad8bebcfa85ea21913814b7d493f262573806"
     )
     assert (
         payload["call_flow_sha256"]

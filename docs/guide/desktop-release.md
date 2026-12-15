@@ -16,11 +16,12 @@ Keep the Sidebar fallback version and release notes current for source checkouts
 ## Local macOS build
 
 Use Python 3.12 and the repository lockfile. On Apple Silicon, install the audio
-and WhisperX extras so the packaged app includes MLX, alignment, and diarization:
+and WhisperX extras plus the Transcribe 2 dependency group. This includes the
+MLX inference runtimes, alignment and diarization. Model weights remain separate.
 
 ```bash
-uv sync --frozen --extra denoise --extra whisperx
-SUBFORGE_BUILD_VERSION=1.3.9 uv run --no-sync --with pyinstaller==6.20.0 python scripts/build_desktop.py --clean --no-archive
+uv sync --frozen --extra denoise --extra whisperx --group transcribe2
+SUBFORGE_BUILD_VERSION=1.4.0 uv run --no-sync --with pyinstaller==6.20.0 python scripts/build_desktop.py --clean --no-archive
 uv run --no-sync python scripts/smoke_desktop.py dist/SubForge.app
 ```
 
@@ -48,7 +49,7 @@ copy remains in installation and staging locations, and detach test disk images.
 To build an app and the drag-install DMG together:
 
 ```bash
-SUBFORGE_BUILD_VERSION=1.3.9 uv run --no-sync --with pyinstaller==6.20.0 --with dmgbuild python build_macos.py
+SUBFORGE_BUILD_VERSION=1.4.0 uv run --no-sync --with pyinstaller==6.20.0 --with dmgbuild python build_macos.py
 ```
 
 That command writes `~/Desktop/SubForge.dmg`. Name the published asset

@@ -12,6 +12,8 @@
 7. 不得把从属连词、主语、时间状语、助动词、修饰语或固定搭配留在上一段末尾，例如 because / it can、they / either know、Now / our、really good / jobs、in / order to、flip the / switch。优先保证语法成分完整，再考虑目标长度
 8. ${target_language_guidance}
 9. 日语不得在连续片假名词或汉字复合词内部断开（如 トンネル、圧力），也不得拆开动词词干与活用语尾（如 掘 / った 或 掘っ / た）；格助词应与前面的名词短语同段，不得让下一段以 が、を、は、に、へ、で、の 等助词开头；属格 の、や、及び、または 等修饰或并列连接不得悬在前段末尾；掘ったトンネル、難しい工事、非常に難しい、抜いていくといった工事 等定语或副词结构必须保持完整；こちらのですね 等短小填充语应与后续实义短语同段
+10. 开场问候、频道或自我介绍，与后面的试驾／车型介绍分别成段。即使后一段以 where 或 and 加时间状语开头（如 where for the past few days I've been living with…），也应保留欢迎语后的边界，不要为凑足词数重新合并。完整车型及其型号后缀（如 Ford Ranger Raptor）不得拆开。
+11. 短指令和邀请（如 Let's try that）应跟自己的动词同段。数量、单位和比较对象（如 one and a half stops better noise reduction）作为一个整体。若相邻两条都跨句，先找整组的自然句末，再放置各个断点。现场口令转入解说时优先换段。
 </instructions>
 
 <output_format>

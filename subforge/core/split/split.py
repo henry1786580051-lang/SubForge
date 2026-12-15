@@ -13,6 +13,7 @@ from subforge.core.split.length_policy import (
     resolve_length_policy,
 )
 from subforge.core.split.split_by_llm import split_by_llm
+from subforge.core.split.vehicle_names import introduction_seam
 from subforge.core.utils.logger import setup_logger
 from subforge.core.utils.text_utils import (
     count_words,
@@ -114,7 +115,7 @@ def _join_texts(texts: List[str]) -> str:
             result += f" {text}"
 
     result = re.sub(r"\s+([,.;:!?，。！？；：、])", r"\1", result)
-    result = re.sub(r"([,;:!?])(?=\S)", r"\1 ", result)
+    result = re.sub(r"([;!?]|(?<!\d)[,:]|[,:](?!\d))(?=\S)", r"\1 ", result)
     return result.strip()
 
 
@@ -277,83 +278,101 @@ class SubtitleSplitter:
             else:
                 asr_data = subtitle_data
 
-            if asr_data.is_word_timestamp() and any(
-                segment.speaker_id for segment in asr_data.segments
-            ):
-                from subforge.core.asr.speaker_diarization import (
-                    smooth_speaker_assignments,
-                )
-
-                smooth_speaker_assignments(asr_data)
-
-            # Imported word timelines can contain suffix echoes introduced by
-            # forced alignment.  Remove only timing-supported atomic echoes
-            # before the splitter turns them into sentence cues.
-            asr_data.deduplicate_alignment_echoes()
-
-            if not asr_data.is_word_timestamp():
-                asr_data = asr_data.split_to_word_segments()
-
-            # 2. 预处理
-            asr_data.segments = preprocess_segments(asr_data.segments, need_lower=False)
-            txt = _join_segment_text(asr_data.segments)
-
-            # 3. 确定Segments数并分割
-            total_word_count = count_words(txt)
-            num_segments = self._determine_num_segments(total_word_count)
-            logger.debug(
-                f"Based on word count {total_word_count},determined segment count: {num_segments}"
-            )
-
-            asr_data_list = self._split_asr_data(asr_data, num_segments)
-
-            # 4. 并发处理
-            processed_segments = self._process_segments(asr_data_list)
-
-            # 5. 合并并优化
-            final_segments = self._merge_processed_segments(processed_segments)
-            final_segments = normalize_boundaries(
-                final_segments,
-                soft_max_words=self.max_word_count_english,
-                hard_max_words=self.hard_max_word_count_english,
-                hard_max_cjk_chars=self.max_word_count_cjk,
-            )
-            self.merge_short_segment(final_segments)
-            # Short-cue merging changes neighboring pairs and can expose a
-            # dependency that did not exist during the first global pass.
-            final_segments = normalize_boundaries(
-                final_segments,
-                soft_max_words=self.max_word_count_english,
-                hard_max_words=self.hard_max_word_count_english,
-                hard_max_cjk_chars=self.max_word_count_cjk,
-            )
-            # Boundary normalization may move a connector such as ``And,``
-            # back into a standalone cue. Run the conservative short-cue merge
-            # once more after the final boundary pass so translation never sees
-            # a one-word connective that belongs to the following utterance.
-            self.merge_short_segment(final_segments)
-            # The last merge can expose a new boundary between the merged cue
-            # and its next neighbor. Finish with an idempotent repair pass, but
-            # do not merge again, so Japanese lexical units and English
-            # dependencies are stable without creating a repair loop.
-            final_segments = normalize_boundaries(
-                final_segments,
-                soft_max_words=self.max_word_count_english,
-                hard_max_words=self.hard_max_word_count_english,
-                hard_max_cjk_chars=self.max_word_count_cjk,
-            )
-            final_segments = finalize_japanese_boundaries(
-                final_segments,
-                hard_max_chars=self.max_word_count_cjk,
-            )
-
-            return ASRData(final_segments)
+            # Music cues are timeline boundaries, not tokens for the LLM.
+            # Processing each adjacent dialogue run also prevents merges across music.
+            markers = [i for i, cue in enumerate(asr_data.segments)
+                       if re.fullmatch(r"[\s♪♫♬♩🎵🎶]+", cue.text)]
+            if not markers:
+                return self._split_dialogue(asr_data)
+            result: list[ASRDataSeg] = []
+            start = 0
+            for boundary in [*markers, len(asr_data.segments)]:
+                if start < boundary:
+                    part = ASRData(asr_data.segments[start:boundary], granularity=asr_data.granularity)
+                    result.extend(self._split_dialogue(part).segments)
+                if boundary < len(asr_data.segments):
+                    result.append(asr_data.segments[boundary])
+                start = boundary + 1
+            return ASRData(result)
 
         except Exception as e:
             logger.error(f"Split failed:{str(e)}")
             raise RuntimeError(f"Split failed:{str(e)}")
         finally:
             self.stop()
+
+    def _split_dialogue(self, asr_data: ASRData) -> ASRData:
+        if asr_data.is_word_timestamp() and any(
+            segment.speaker_id for segment in asr_data.segments
+        ):
+            from subforge.core.asr.speaker_diarization import (
+                smooth_speaker_assignments,
+            )
+
+            smooth_speaker_assignments(asr_data)
+
+        # Imported word timelines can contain suffix echoes introduced by
+        # forced alignment.  Remove only timing-supported atomic echoes
+        # before the splitter turns them into sentence cues.
+        asr_data.deduplicate_alignment_echoes()
+
+        if not asr_data.is_word_timestamp() or any(len(s.words) > 1 for s in asr_data.segments):
+            asr_data = asr_data.split_to_word_segments()
+
+        # 2. 预处理
+        asr_data.segments = preprocess_segments(asr_data.segments, need_lower=False)
+        txt = _join_segment_text(asr_data.segments)
+
+        # 3. 确定Segments数并分割
+        total_word_count = count_words(txt)
+        num_segments = self._determine_num_segments(total_word_count)
+        logger.debug(
+            f"Based on word count {total_word_count},determined segment count: {num_segments}"
+        )
+
+        asr_data_list = self._split_asr_data(asr_data, num_segments)
+
+        # 4. 并发处理
+        processed_segments = self._process_segments(asr_data_list)
+
+        # 5. 合并并优化
+        final_segments = self._merge_processed_segments(processed_segments)
+        final_segments = normalize_boundaries(
+            final_segments,
+            soft_max_words=self.max_word_count_english,
+            hard_max_words=self.hard_max_word_count_english,
+            hard_max_cjk_chars=self.max_word_count_cjk,
+        )
+        self.merge_short_segment(final_segments)
+        # Short-cue merging changes neighboring pairs and can expose a
+        # dependency that did not exist during the first global pass.
+        final_segments = normalize_boundaries(
+            final_segments,
+            soft_max_words=self.max_word_count_english,
+            hard_max_words=self.hard_max_word_count_english,
+            hard_max_cjk_chars=self.max_word_count_cjk,
+        )
+        # Boundary normalization may move a connector such as ``And,``
+        # back into a standalone cue. Run the conservative short-cue merge
+        # once more after the final boundary pass so translation never sees
+        # a one-word connective that belongs to the following utterance.
+        self.merge_short_segment(final_segments)
+        # The last merge can expose a new boundary between the merged cue
+        # and its next neighbor. Finish with an idempotent repair pass, but
+        # do not merge again, so Japanese lexical units and English
+        # dependencies are stable without creating a repair loop.
+        final_segments = normalize_boundaries(
+            final_segments,
+            soft_max_words=self.max_word_count_english,
+            hard_max_words=self.hard_max_word_count_english,
+            hard_max_cjk_chars=self.max_word_count_cjk,
+        )
+        final_segments = finalize_japanese_boundaries(
+            final_segments,
+            hard_max_chars=self.max_word_count_cjk,
+        )
+
+        return ASRData(final_segments)
 
     def _determine_num_segments(
         self, word_count: int, threshold: int = SEGMENT_WORD_THRESHOLD
@@ -874,6 +893,15 @@ class SubtitleSplitter:
             )
             current_text = current_seg.text.strip()
             next_text = next_seg.text.strip()
+            if introduction_seam(current_text, next_text):
+                i += 1
+                continue
+            if re.search(r"[.!?]$", current_text) and any(
+                re.fullmatch(r"let['’]s\s+[^.!?]+[.!?]", text, re.I)
+                for text in (current_text, next_text)
+            ):
+                i += 1
+                continue
             current_first_word = next(
                 iter(re.findall(r"[A-Za-z']+", current_text.lower())), ""
             )

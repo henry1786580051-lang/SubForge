@@ -111,6 +111,7 @@ class TranscribeModelEnum(Enum):
     """转录模型"""
 
     WHISPER_API = "Whisper [API] ✨"
+    TRANSCRIBE2 = "Transcribe 2"
     WHISPERX = "WhisperX"
     FASTER_WHISPER = "FasterWhisper ✨"
     WHISPER_CPP = "WhisperCpp"
@@ -413,6 +414,15 @@ ASR_LANGUAGE_CAPABILITIES: dict[TranscribeModelEnum, ASRLanguageCapability] = {
         supported_languages=_get_all_languages_except_auto(),
         supports_auto=False,
     ),
+    TranscribeModelEnum.TRANSCRIBE2: ASRLanguageCapability(
+        supported_languages=[
+            TranscribeLanguageEnum[name] for name in (
+                "ARABIC", "GERMAN", "GREEK", "ENGLISH", "SPANISH", "FRENCH", "ITALIAN",
+                "JAPANESE", "KOREAN", "DUTCH", "POLISH", "PORTUGUESE", "VIETNAMESE", "CHINESE",
+            )
+        ],
+        supports_auto=True,
+    ),
     TranscribeModelEnum.WHISPERX: ASRLanguageCapability(
         supported_languages=_get_all_languages_except_auto(),
         supports_auto=True,
@@ -480,6 +490,8 @@ class TranscribeConfig:
     diarization_model_dir: str = ""
     cancel_event: Any = None
     missing_alignment_model_callback: Any = None
+    # Original media for optional stereo verification, never a saved preference.
+    source_media_path: str = ""
 
     def _mask_key(self, key: Optional[str]) -> str:
         """Mask sensitive key for display"""

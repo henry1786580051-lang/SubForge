@@ -4,6 +4,28 @@ import { useAppStore } from "./appStore";
 const first = { id: 1, start: "00:00:00,000", end: "00:00:02,000", text: "Hello", translated: "你好" };
 beforeEach(() => { useAppStore.getState().setIsProcessing(false); useAppStore.getState().setSubtitles([{ ...first }]); });
 describe("subtitle undo", () => {
+  it("supports redo, discards an abandoned branch and clears both stacks on import", () => {
+    const store = useAppStore.getState();
+    store.updateSubtitle(1, "translated", "第一次修改");
+    store.undoSubtitleEdit();
+    store.redoSubtitleEdit();
+    expect(useAppStore.getState().subtitles[0].translated).toBe("第一次修改");
+    store.undoSubtitleEdit();
+    store.updateSubtitle(1, "translated", "新的分支");
+    store.redoSubtitleEdit();
+    expect(useAppStore.getState().subtitles[0].translated).toBe("新的分支");
+    store.setSubtitles([first]);
+    expect(useAppStore.getState().subtitleFuture).toEqual([]);
+  });
+  it("keeps review findings bound to a document and acknowledgements to its content", () => {
+    const store = useAppStore.getState();
+    store.setSubtitles([first], { quality_review: { structure: { status: "needs_review", unresolved_boundaries: [1] } } });
+    expect(useAppStore.getState().documentReview.findings).toHaveLength(1);
+    store.acknowledgeIssue("structure:1", "snapshot", true);
+    store.setSubtitles([{ ...first, text: "New file" }]);
+    expect(useAppStore.getState().documentReview.findings).toEqual([]);
+    expect(useAppStore.getState().documentReview.acknowledgements).toEqual({});
+  });
   it("restores text and structural edits in order", () => {
     const store = useAppStore.getState();
     store.updateSubtitle(1, "translated", "您好");

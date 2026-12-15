@@ -18,8 +18,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/henry1786580051-lang/SubForge/releases/download/v1.3.9/SubForge-1.3.9-macos-arm64.dmg"><strong>macOS Apple Silicon · DMG</strong></a>
-  · <a href="https://github.com/henry1786580051-lang/SubForge/releases/download/v1.3.9/SubForge-1.3.9-windows-x64-setup.exe"><strong>Windows x64 · EXE</strong></a>
+  <a href="https://github.com/henry1786580051-lang/SubForge/releases/download/v1.4.0/SubForge-1.4.0-macos-arm64.dmg"><strong>macOS Apple Silicon · DMG</strong></a>
+  · <a href="https://github.com/henry1786580051-lang/SubForge/releases/download/v1.4.0/SubForge-1.4.0-windows-x64-setup.exe"><strong>Windows x64 · EXE</strong></a>
   · <a href="https://github.com/henry1786580051-lang/SubForge/releases/latest">最新版本与更新日志</a>
   · <a href="https://henry1786580051-lang.github.io/SubForge/">使用文档</a>
   · <a href="https://github.com/henry1786580051-lang/SubForge/issues">问题反馈</a>
@@ -37,16 +37,15 @@ SubForge 将素材导入、语音转录、断句翻译、字幕编辑与导出�
 | --- | --- | --- |
 | Apple Silicon 使用 MLX，Windows 使用 CTranslate2；WhisperX forced alignment 与 TEN-VAD 保守校准词级边界 | 按上下文和说话人轮次翻译，校验漏译、错位、重复、占位语和思考内容泄漏 | 实时进度、中间结果增量保存、失败条目局部重试、恢复字幕和聚合 LLM 日志 |
 
-### v1.3.9 更新
+### v1.4.0 更新
 
-- **保留完整车型与开场介绍**：分开问候、车型介绍和补充说明，避免型号、配置与驱动标识被拆开。
-- **修复通用分段和中文结构**：保护条件句、修饰语、名词短语及动作结构，避免“如果你想”“之类的”和“开始抬升”等被留在错误的字幕边界。
-- **减少语境误译和规则误报**：结合原文升降系统语境处理指代；识别完整车型枚举、把字句、复合词与独立短回答。
-- **完善异常恢复**：缺译前后的完整区域分别复核；失败时保留可用检查点，明确显示缺译、已复核、未复核和待复核项。
-- **阅读目标保留事实优先**：将阅读长度目标传给翻译，开场过长时尝试受校验的精简；无法安全压缩时保留事实并提示复核。
-- **验证**：3309 项本地 Python、77 项前端测试通过；完成官方 DeepSeek 整片实测和 11 组问题窗口核验。
+- **Apple Silicon 可选 Transcribe 2 或 Whisper。** 从模型库下载其中一个即可开始转录。Transcribe 2 在英语录音中可以用自身复核短插话和低置信度词。多人分离模型单独下载。
+- **按原声校对。** 在待审列表中查看前后文、回听原声或局部修复译文。支持双语查找替换、按编号或时间跳转、连续编辑和重做。改进 macOS 原生工具栏和深色外观。
+- **保留语境和时间。** 重新断句保护数量单位、型号和时间短语。翻译缓存区分前后文，英译简体中文时可自动匹配摄影、汽车术语。
+- **保护原稿。** 重复转录自动避开同名文件，取消任务会恢复原文档。只改译文保留已验证的逐词时间和角色，ASS 编辑保留重叠事件、样式和图层。
+- **中文标点美化。** 句中停顿标点替换为两个半角空格，删除句尾标点，保留小数、型号和英文原文。
 
-详情见 [v1.3.9 发布说明](https://github.com/henry1786580051-lang/SubForge/releases/tag/v1.3.9) · [完整更新日志](CHANGELOG.md)。
+详情见 [v1.4.0 发布说明](https://github.com/henry1786580051-lang/SubForge/releases/tag/v1.4.0) · [完整更新日志](CHANGELOG.md)。
 
 ## 更多界面
 
@@ -64,11 +63,13 @@ flowchart LR
     A["导入与预检"] --> B{"音频策略"}
     B -->|单人固定语言| C["可选 DeepFilterNet3"]
     B -->|多人或自动语言| D["保留原始音轨"]
-    C --> E["WhisperX ASR"]
+    C --> E{"本地转录引擎"}
     D --> E
-    E --> F["混合语言区间复听"]
-    F --> G["逐语言 forced alignment"]
-    G --> H["TEN-VAD 保守边界校验"]
+    E --> F["Whisper 与混合语言区间复听"]
+    F --> G["按可用模型进行词级对齐"]
+    E --> T["Apple Silicon · Transcribe 2 原生逐词时间"]
+    T --> H["原声复核与边界校验"]
+    G --> H
     H --> I["可选 Community-1 说话人分离"]
     I --> J["智能断句与保守纠错"]
     J --> K["上下文 / 对话感知翻译"]
@@ -81,10 +82,10 @@ flowchart LR
 
 | 能力 | 实现与边界 |
 | --- | --- |
-| 本地语音识别 | WhisperX：Apple Silicon 使用 MLX Whisper；Windows 使用 Faster-Whisper/CTranslate2，可选 CUDA 或 CPU |
-| 词级时间轴 | 对齐前展开数字、单位和符号；按语言选择 forced alignment 模型；TEN-VAD 只修正可疑边界 |
+| 本地语音识别 | Apple Silicon 可选 MLX Whisper 或 Transcribe 2。Windows 使用 Faster-Whisper/CTranslate2，可选 CUDA 或 CPU |
+| 词级时间轴 | Transcribe 2 使用原生逐词时间。Whisper 按语言选择对齐模型，MLX Whisper 可回退到原生逐词时间 |
 | 混合语言 | 自动语言探测、高置信度外语区间局部复听、逐语言对齐与缺失模型提示；手动选择源语言时不改变原有固定语言流程 |
-| 多人语音 | pyannote Community-1，支持双人、自动 1–10 人或指定 2–10 人；标签只用于内部轮次，不写入最终字幕 |
+| 多人语音 | pyannote Community-1，支持双人、自动 1–10 人或指定 2–10 人；可在编辑器校对说话人，双语处理结果默认隐藏标签 |
 | 智能断句 | 语义重组后校验原文覆盖、字幕长度、键完整性和时间轴，不允许吞词或自由改写 |
 | 对话感知翻译 | 将可靠的说话人标签匿名化为临时轮次，结合前后文处理指代、问答和省略；单人任务不增加该开销 |
 | 结果质量门 | 检查空译文、跨条错位、相邻重复、编辑占位语、思考内容、数字和专有名词异常，仅重试失败条目 |
@@ -107,7 +108,7 @@ flowchart LR
 ```text
 语义断句 -> 保守纠错 -> 全局上下文 -> 批量翻译
   -> 可选反思 -> 漏译/错位/重复/泄漏检查
-  -> 失败键局部恢复 -> 中文逗号和句号本地清理
+  -> 失败键局部恢复 -> 中文标点美化
 ```
 
 - MiniMax 使用官方 Anthropic 兼容协议，原生区分 `thinking` 与最终 `text`；M3 遇到 HTTP 429 时保持任务存活并等待恢复。
@@ -123,15 +124,15 @@ flowchart LR
 
 ### 桌面版
 
-当前发布版本为 **v1.3.9**。安装包已包含应用、前端、Python 运行时和媒体工具，不需要先安装 Python 或 Node.js。
+当前发布版本为 **v1.4.0**。安装包已包含应用、前端、Python 运行时和媒体工具，不需要先安装 Python 或 Node.js。
 
 | 平台 | 下载 | 安装 |
 | --- | --- | --- |
-| macOS Apple Silicon | [SubForge-1.3.9-macos-arm64.dmg](https://github.com/henry1786580051-lang/SubForge/releases/download/v1.3.9/SubForge-1.3.9-macos-arm64.dmg) | 打开 DMG，将 SubForge 拖入 Applications |
-| Windows x64 | [SubForge-1.3.9-windows-x64-setup.exe](https://github.com/henry1786580051-lang/SubForge/releases/download/v1.3.9/SubForge-1.3.9-windows-x64-setup.exe) | 运行 EXE 安装程序，按向导完成安装 |
+| macOS Apple Silicon | [SubForge-1.4.0-macos-arm64.dmg](https://github.com/henry1786580051-lang/SubForge/releases/download/v1.4.0/SubForge-1.4.0-macos-arm64.dmg) | 打开 DMG，将 SubForge 拖入 Applications |
+| Windows x64 | [SubForge-1.4.0-windows-x64-setup.exe](https://github.com/henry1786580051-lang/SubForge/releases/download/v1.4.0/SubForge-1.4.0-windows-x64-setup.exe) | 运行 EXE 安装程序，按向导完成安装 |
 
-- [SHA-256 校验文件](https://github.com/henry1786580051-lang/SubForge/releases/download/v1.3.9/SHA256SUMS.txt) · [最新 Release](https://github.com/henry1786580051-lang/SubForge/releases/latest)。
-- Whisper、强制对齐和说话人模型按需单独下载；已有模型目录可继续使用。云端翻译需配置所选服务商和相应凭据。
+- [SHA-256 校验文件](https://github.com/henry1786580051-lang/SubForge/releases/download/v1.4.0/SHA256SUMS.txt) · [最新 Release](https://github.com/henry1786580051-lang/SubForge/releases/latest)。
+- Transcribe 2、Whisper、强制对齐和说话人模型按需单独下载。已有模型目录可继续使用。云端翻译需配置所选服务商和相应凭据。
 - macOS 安装包使用 **ad-hoc 签名，未经 Apple 公证**；当前未上架 App Store。原生 Liquid Glass 效果需要 macOS 26。
 - 当前公开安装包面向 Apple Silicon Mac 与 Windows x64；没有单独 CUDA 安装包。Linux 以 Web／CLI 源码运行和开发验证为主。
 
@@ -146,8 +147,8 @@ flowchart LR
 git clone https://github.com/henry1786580051-lang/SubForge.git
 cd SubForge
 
-uv sync --extra whisperx --extra denoise
-PYTHONPATH=backend uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+uv sync --extra whisperx --extra denoise --group transcribe2
+PYTHONPATH=backend uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 另开一个终端：
@@ -174,7 +175,7 @@ uv run subforge subtitle input.srt
 
 ## 历史实测案例
 
-以下为旧版开发阶段保存的样本结果，未在 v1.3.0 重新跑测。结构检查、原文相似度及 token 用量不代表完整语义准确率，也不是当前版本的成本承诺。
+以下为旧版开发阶段保存的样本结果，未在 v1.4.0 重新跑测。结构检查、原文相似度及 token 用量不代表完整语义准确率，也不是当前版本的成本承诺。
 
 <details>
 <summary><strong>展开 Audi Q3 与五人访谈案例、字幕和阶段用量</strong></summary>

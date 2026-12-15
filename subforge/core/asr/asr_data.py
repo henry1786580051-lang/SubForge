@@ -1,25 +1,27 @@
+import gzip
 import hashlib
 import json
+import logging
 import math
 import os
 import platform
 import re
 import unicodedata
-from dataclasses import dataclass
+import zlib
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple, cast
 
 from ..entities import SubtitleLayoutEnum
-from ..utils.atomic_write import atomic_write_srt, atomic_write_text
+from ..utils.atomic_write import atomic_write_bytes, atomic_write_srt, atomic_write_text
 from ..utils.subtitle_parsing import parse_subtitle_text
 from ..utils.subtitle_text import finalize_chinese_translation_punctuation
 from ..utils.text_utils import is_mainly_cjk
 from .compound_numbers import parse_tire_size
 
 # 多语言分词模式(支持词级和字符级语言)
-_WORD_SPLIT_PATTERN = (
-    r"[a-zA-Z\u00c0-\u00ff\u0100-\u017f']+"  # 拉丁字符(含扩展)
-    r"|[\u0400-\u04ff]+"  # 西里尔字母(俄文)
+_SCRIPT_WORDS = (
+    r"[\u0400-\u04ff]+"  # 西里尔字母(俄文)
     r"|[\u0370-\u03ff]+"  # 希腊字母
     r"|[\u0600-\u06ff]+"  # 阿拉伯文
     r"|[\u0590-\u05ff]+"  # 希伯来文
@@ -34,6 +36,40 @@ _WORD_SPLIT_PATTERN = (
     r"|[\u0e80-\u0eff]"  # 老挝文
     r"|[\u1000-\u109f]"  # 缅甸文
 )
+
+_WORD_SPLIT_PATTERN = r"[a-zA-Z\u00c0-\u017f']+|" + _SCRIPT_WORDS
+
+# Keep identifier and measurement punctuation inside an estimated display word.
+# The older lexical pattern is also used by alignment and echo detection.
+_RESPLIT_WORD = re.compile(
+    r"[a-zA-Z\u00c0-\u017f0-9]+(?:(?:[./’'_‐‑–-]|(?<=\d)[,:](?=\d))[a-zA-Z\u00c0-\u017f0-9]+)*"
+    + "|" + _SCRIPT_WORDS + r"|\w"
+)
+
+
+def _display_words(text: str) -> list[str]:
+    """Estimate word boundaries while keeping punctuation attached to spoken text."""
+    words = []
+    prefix = ""
+    for chunk in text.split():
+        matches = list(_RESPLIT_WORD.finditer(chunk))
+        if not matches:
+            if words and not all(ch in "([{“‘「【《" for ch in chunk):
+                words[-1] += chunk
+            else:
+                prefix += chunk
+            continue
+        start = 0
+        for following in matches[1:]:
+            words.append(prefix + chunk[start:following.start()])
+            prefix = ""
+            start = following.start()
+        words.append(prefix + chunk[start:])
+        prefix = ""
+    if words and prefix:
+        words[-1] += prefix
+    return words or ([text.strip()] if re.search(r"[♪♫♬♩🎵🎶]", text) else [])
+
 
 TimestampGranularity = Literal["unknown", "word", "sentence"]
 TimestampSource = Literal[
@@ -140,6 +176,7 @@ class ASRDataSeg:
         self.start_time = start_time
         self.end_time = end_time
         self.speaker_id = speaker_id
+        self.hidden_speaker = False
         self.timestamp_granularity: TimestampGranularity = timestamp_granularity
         self.timing_source: TimestampSource = timing_source
         self.language_code = normalize_language_code(language_code) or infer_text_language(text)
@@ -155,6 +192,38 @@ class ASRDataSeg:
                     language_code=self.language_code,
                 )
             ]
+
+    def set_speaker_id(self, speaker_id: str) -> None:
+        self.speaker_id = speaker_id
+        for word in self.words:
+            word.speaker_id = speaker_id
+
+    def _aligned_display_words(self) -> list[ASRWord]:
+        """Reuse word times only if they still describe this cue's displayed source."""
+        words = self.words
+        if not words or words[0].start_time < self.start_time or words[-1].end_time > self.end_time:
+            return []
+        if any(w.end_time <= w.start_time or not w.text.strip() for w in words):
+            return []
+        if any(b.start_time < a.end_time for a, b in zip(words, words[1:])):
+            return []
+        raw = [w.text.strip() for w in words]
+        if self.text.split() == " ".join(raw).split():
+            return list(words)
+        # Word-aligned CJK often has no spaces between raw tokens.
+        if "".join(raw) == self.text.strip() and is_mainly_cjk(self.text):
+            return list(words)
+        tokens = _display_words(self.text)
+        if len(tokens) != len(words):
+            return []
+        # Permit punctuation/case polishing around a word, never an internal
+        # decimal, hyphen or lexical change that would misassign old timings.
+        def lexical(text: str) -> str:
+            return re.sub(r"^\W+|\W+$", "", text).casefold()
+
+        if any(lexical(a) != lexical(b) for a, b in zip(raw, tokens)):
+            return []
+        return [w if w.text.strip() == t else replace(w, text=t) for w, t in zip(words, tokens)]
 
     @classmethod
     def from_segments(
@@ -239,6 +308,9 @@ class ASRDataSeg:
         return f"ASRDataSeg({self.text}, {self.start_time}, {self.end_time})"
 
 
+DEFAULT_NUMERIC_WORD_CAP_MS = 1400
+
+
 class ASRData:
     def __init__(
         self,
@@ -269,6 +341,7 @@ class ASRData:
         self.coverage_issues: list[dict] = []
         self.excluded_speech_ranges: list[dict] = []
         self.confirmed_non_speech_ranges: list[dict] = []
+        self.recovered_speech_ranges: list[tuple[int, int]] = []
         if timing_source == "unknown":
             if len(explicit_sources) == 1:
                 self.timing_source = next(iter(explicit_sources))
@@ -358,54 +431,41 @@ class ASRData:
         return word_level_ratio >= WORD_LEVEL_THRESHOLD
 
     def split_to_word_segments(self) -> "ASRData":
-        """将句子级字幕分割为词级字幕,并按音素估算分配时间戳
-
-        时间戳分配基于音素估算(每4个字符约1个音素)
-
-        Returns:
-            修改后的ASRData实例
-        """
-        CHARS_PER_PHONEME = 4
-        new_segments = []
-
-        for seg in self.segments:
-            text = seg.text
-            duration = seg.end_time - seg.start_time
-
-            # 使用统一的多语言分词模式
-            words_list = list(re.finditer(_WORD_SPLIT_PATTERN, text))
-
-            if not words_list:
-                continue
-
-            # 计算总音素数
-            total_phonemes = sum(math.ceil(len(w.group()) / CHARS_PER_PHONEME) for w in words_list)
-            time_per_phoneme = duration / max(total_phonemes, 1)
-
-            # 为每个词分配时间戳
-            current_time = seg.start_time
-            for word_match in words_list:
-                word = word_match.group()
-                word_phonemes = math.ceil(len(word) / CHARS_PER_PHONEME)
-                word_duration = int(time_per_phoneme * word_phonemes)
-
-                word_end_time = min(current_time + word_duration, seg.end_time)
-                new_segments.append(
-                    ASRDataSeg(
-                        text=word,
-                        start_time=current_time,
-                        end_time=word_end_time,
-                        speaker_id=seg.speaker_id,
-                        timestamp_granularity="word",
-                        timing_source="estimated",
-                        language_code=seg.language_code,
-                    )
-                )
-                current_time = word_end_time
-
-        self.segments = new_segments
+        """Flatten existing aligned words; estimate only cues without a usable alignment."""
+        segments: list[ASRDataSeg] = []
+        for cue in self.segments:
+            words = cue._aligned_display_words()
+            if not words:
+                tokens = _display_words(cue.text)
+                weights = [math.ceil(len(token) / 4) for token in tokens]
+                total = sum(weights)
+                duration = max(0, cue.end_time - cue.start_time)
+                elapsed = 0
+                start = cue.start_time
+                for token, weight in zip(tokens, weights):
+                    elapsed += weight
+                    end = cue.start_time + duration * elapsed // total
+                    words.append(ASRWord(
+                        token, start, end, cue.speaker_id,
+                        timing_source="estimated", language_code=cue.language_code,
+                    ))
+                    start = end
+            for word in words:
+                speaker = word.speaker_id or cue.speaker_id
+                language = word.language_code or cue.language_code
+                source = word.timing_source
+                if source == "unknown" and cue.timing_source != "mixed":
+                    source = cue.timing_source
+                if (speaker, language, source) != (word.speaker_id, word.language_code, word.timing_source):
+                    word = replace(word, speaker_id=speaker, language_code=language, timing_source=source)
+                segments.append(ASRDataSeg(
+                    word.text, word.start_time, word.end_time, words=[word],
+                    speaker_id=speaker, language_code=language,
+                    timestamp_granularity="word", timing_source=word.timing_source,
+                ))
+        self.segments = segments
         self.granularity = "word"
-        self.timing_source = "estimated"
+        self.timing_source = _common_timing_source([s.words[0] for s in segments])
         return self
 
     def remove_punctuation(self) -> "ASRData":
@@ -417,7 +477,7 @@ class ASRData:
         return self
 
     def replace_chinese_translation_punctuation(self) -> "ASRData":
-        """Replace Chinese commas and periods in translated subtitle lines.
+        """Space internal pauses and remove line-final punctuation in Chinese translations.
 
         This is a display-only finalization pass for Chinese subtitle output.
         It touches only ``translated_text`` and preserves punctuation inside
@@ -427,12 +487,33 @@ class ASRData:
             seg.translated_text = finalize_chinese_translation_punctuation(seg.translated_text)
         return self
 
+    def save_new_srt(
+        self, target: Path, *, numbered: bool = True,
+        layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ORIGINAL_ON_TOP,
+        speaker_style: Literal["label", "dash", "none"] = "label",
+    ) -> Path:
+        """Automatic results never own an existing file, even on a retry."""
+        if target.suffix != ".srt":
+            raise ValueError("Expected an SRT output")
+        for number in range(1, 10_001):
+            path = target if number == 1 else target.with_stem(f"{target.stem} ({number})")
+            if numbered and path.exists():
+                continue
+            try:
+                self.save(str(path), layout=layout, speaker_style=speaker_style, exclusive=True)
+                return path
+            except FileExistsError:
+                if not numbered or not os.path.lexists(path):
+                    raise
+        raise FileExistsError(f"No free output path for {target}")
+
     def save(
         self,
         save_path: str,
         ass_style: Optional[str] = None,
         layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ORIGINAL_ON_TOP,
         speaker_style: Literal["label", "dash", "none"] = "label",
+        *, exclusive: bool = False,
     ) -> None:
         """Save ASRData to file in specified format.
 
@@ -449,7 +530,7 @@ class ASRData:
             self.to_srt(
                 save_path=save_path,
                 layout=layout,
-                speaker_style=speaker_style,
+                speaker_style=speaker_style, exclusive=exclusive,
             )
         elif save_path.endswith(".txt"):
             self.to_txt(save_path=save_path, layout=layout)
@@ -464,16 +545,24 @@ class ASRData:
             raise ValueError(f"Unsupported file extension: {save_path}")
 
     @staticmethod
+    def _document_revision(subtitle_path: str) -> str:
+        # Identical visible subtitles from different recordings need independent
+        # evidence. A replaced file also loses the previous document's identity.
+        path = Path(handle_long_path(subtitle_path)).resolve()
+        with path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            identity = (str(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns)
+            digest = hashlib.sha256(repr(identity).encode())
+            digest.update(handle.read())
+        return digest.hexdigest()
+
+    @staticmethod
     def _language_metadata_key(subtitle_path: str) -> str:
-        path = Path(handle_long_path(subtitle_path))
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        return f"subtitle-language:v1:{digest}"
+        return "subtitle-language:v2:" + ASRData._document_revision(subtitle_path)
 
     @staticmethod
     def _timing_metadata_key(subtitle_path: str) -> str:
-        path = Path(handle_long_path(subtitle_path))
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        return f"subtitle-timing:v1:{digest}"
+        return "subtitle-timing:v2:" + ASRData._document_revision(subtitle_path)
 
     def save_language_metadata(self, subtitle_path: str) -> None:
         """Persist internal language labels without changing the user-visible SRT."""
@@ -621,6 +710,7 @@ class ASRData:
         layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ORIGINAL_ON_TOP,
         save_path=None,
         speaker_style: Literal["label", "dash", "none"] = "label",
+        *, exclusive: bool = False,
     ) -> str:
         """Convert to SRT subtitle format"""
         self.fix_boundary_overlaps()
@@ -659,8 +749,80 @@ class ASRData:
         srt_text = "\n".join(srt_lines)
         if save_path:
             save_path = handle_long_path(save_path)
-            atomic_write_srt(save_path, srt_text)
+            atomic_write_srt(save_path, srt_text, exclusive=exclusive)
+            if layout != SubtitleLayoutEnum.ONLY_TRANSLATE:
+                self.save_word_timeline(save_path)
         return srt_text
+
+    @staticmethod
+    def _timeline_path(subtitle_path: str) -> Path:
+        from subforge.config import SUBTITLE_METADATA_PATH
+
+        key = hashlib.sha256(os.fsencode(Path(subtitle_path).resolve())).hexdigest()
+        return SUBTITLE_METADATA_PATH / f"{key}.json.gz"
+
+    def save_word_timeline(self, subtitle_path: str) -> None:
+        """Persist one revision per document, outside disposable inference caches."""
+        if Path(subtitle_path).name.endswith("_partial.srt"):
+            return
+        entries = [
+            [s.start_time, s.end_time, s.text.strip(), [asdict(w) for w in s.words],
+             s.speaker_id, s.language_code, s.timing_source, s.timestamp_granularity]
+            for s in self.segments if s.words or s.speaker_id or s.language_code
+        ]
+        if not entries:
+            return
+        try:
+            payload = {"version": 1, "revision": self._document_revision(subtitle_path), "entries": entries}
+            compressed = gzip.compress(json.dumps(payload, ensure_ascii=False).encode(), compresslevel=1)
+            atomic_write_bytes(self._timeline_path(subtitle_path), compressed)
+        except (OSError, ValueError, TypeError) as exc:
+            logging.getLogger(__name__).warning("Could not persist exported word timing: %s", exc)
+
+    def _restore_word_timeline(self, subtitle_path: str) -> None:
+        try:
+            payload = json.loads(gzip.decompress(self._timeline_path(subtitle_path).read_bytes()))
+            if payload["version"] != 1 or payload["revision"] != self._document_revision(subtitle_path):
+                return
+            timeline = {
+                (start, end, text): ([ASRWord(**w) for w in words], speaker, language, source, granularity)
+                for start, end, text, words, speaker, language, source, granularity in payload["entries"]
+            }
+        except (OSError, EOFError, ValueError, TypeError, KeyError, zlib.error):
+            return
+        restored = False
+        for s in self.segments:
+            entry = timeline.get((s.start_time, s.end_time, s.text.strip()))
+            if entry is None:
+                continue
+            words, speaker, language, source, granularity = entry
+            s.hidden_speaker = bool(speaker and not s.speaker_id)
+            s.speaker_id = s.speaker_id or speaker
+            s.language_code = language
+            if words:
+                restored = True
+                s.words, s.timing_source = words, source
+                s.timestamp_granularity = "word" if granularity == "word" else "sentence"
+                if s.speaker_id and len(words) == 1:
+                    s.set_speaker_id(s.speaker_id)
+        if restored:
+            self.granularity = "word" if all(s.timestamp_granularity == "word" for s in self.segments) else "sentence"
+            sources: set[TimestampSource] = {s.timing_source for s in self.segments}
+            self.timing_source = next(iter(sources)) if len(sources) == 1 else "mixed"
+
+    def inherit_unchanged_timing(self, previous: "ASRData") -> None:
+        """Only an explicit editor save may transfer matching cues between revisions."""
+        before = {(s.start_time, s.end_time, s.text.strip()): s for s in previous.segments}
+        for cue in self.segments:
+            old = before.get((cue.start_time, cue.end_time, cue.text.strip()))
+            if old is None:
+                continue
+            cue.words = [replace(w) for w in old.words]
+            cue.timing_source = old.timing_source
+            cue.timestamp_granularity = old.timestamp_granularity
+            cue.language_code = old.language_code
+            if cue.speaker_id != old.speaker_id:
+                cue.set_speaker_id(cue.speaker_id)
 
     def to_lrc(self, save_path=None) -> str:
         """Convert to LRC subtitle format"""
@@ -2101,7 +2263,7 @@ class ASRData:
     def cap_abnormal_word_durations(
         self,
         default_max_ms: int = 900,
-        numeric_max_ms: int = 1400,
+        numeric_max_ms: int = DEFAULT_NUMERIC_WORD_CAP_MS,
         min_trim_ms: int = 250,
     ) -> "ASRData":
         """Cap obviously overlong word-level timestamps.
@@ -2229,6 +2391,8 @@ class ASRData:
             )
             if 80 <= tail_error <= max_adjustment_ms and next_start >= speech_end + 80:
                 candidate_end = min(speech_end + boundary_pad_ms, next_start - boundary_pad_ms)
+                if self.media_duration_ms is not None:
+                    candidate_end = min(candidate_end, self.media_duration_ms)
                 if candidate_end > last.end_time:
                     last.end_time = candidate_end
                     if last.timestamp_granularity == "word" and last.words:
@@ -2436,8 +2600,10 @@ class ASRData:
 
     def clip_to_media_duration(self, duration_ms: int) -> "ASRData":
         """Remove or clip timestamps that extend beyond the source media."""
-        if duration_ms <= 0 or not self.segments:
+        if duration_ms <= 0:
             return self
+        # Later VAD padding must respect the same media boundary.
+        self.media_duration_ms = duration_ms
 
         clipped: list[ASRDataSeg] = []
         for segment in self.segments:
@@ -2480,7 +2646,9 @@ class ASRData:
         suffix = file_path_obj.suffix.lower()
 
         if suffix == ".srt":
-            return ASRData.from_srt(content).restore_language_metadata(str(file_path_obj))
+            data = ASRData.from_srt(content).restore_language_metadata(str(file_path_obj))
+            data._restore_word_timeline(str(file_path_obj))
+            return data
         elif suffix == ".vtt":
             if "<c>" in content:
                 return ASRData.from_youtube_vtt(content)

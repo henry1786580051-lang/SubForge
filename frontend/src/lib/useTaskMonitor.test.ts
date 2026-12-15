@@ -7,17 +7,21 @@ const harness = vi.hoisted(() => ({
   effects: [] as Array<() => void | (() => void)>,
   refs: [] as Array<{ current: unknown }>,
   store: {
+    reviewMedia: null as string | null,
+    subtitleFile: null as string | null,
+    previous: null as SubtitleSegment[] | null,
     currentTaskId: "task-1" as string | null,
     subtitles: [] as SubtitleSegment[],
     savedSubtitles: [] as SubtitleSegment[],
     config: { transcribeModel: "whisper_cpp", sourceLanguage: "auto" },
     documentLoading: false, subtitleSaving: false,
+    subtitleDocumentRevision: 1,
     status: "idle",
     taskStatus: "idle", isProcessing: false,
     setCurrentTaskId: vi.fn(), setTaskState: vi.fn(), setTaskAttention: vi.fn(),
-    setSubtitleFile: vi.fn(), setSubtitles: vi.fn(), setPreviewSubtitles: vi.fn(), setError: vi.fn(), setIsProcessing: vi.fn(),
+    setSubtitleFile: vi.fn(), setSubtitles: vi.fn(), commitSubtitles: vi.fn(), setPreviewSubtitles: vi.fn(), setError: vi.fn(), setIsProcessing: vi.fn(),
   },
-  flush: vi.fn(), load: vi.fn(), getTask: vi.fn(), cancel: vi.fn(), start: vi.fn(),
+  flush: vi.fn(), load: vi.fn(), getTask: vi.fn(), cancel: vi.fn(), start: vi.fn(), repair: vi.fn(),
 }));
 
 vi.mock("react", () => ({
@@ -30,13 +34,13 @@ vi.mock("react", () => ({
   useCallback: (callback: unknown) => callback,
 }));
 vi.mock("@/store/appStore", () => ({
-  useAppStore: Object.assign(() => harness.store, { getState: () => harness.store }),
+  useAppStore: Object.assign(() => harness.store, { getState: () => harness.store, setState: (patch: object) => Object.assign(harness.store, patch) }),
 }));
 vi.mock("@/lib/api", () => ({
   API_BASE: "http://localhost:8000",
   configApi: { flush: harness.flush },
   tasksApi: { get: harness.getTask, cancel: harness.cancel },
-  subtitlesApi: { load: harness.load },
+  subtitlesApi: { load: harness.load, repair: harness.repair },
   transcribeApi: { start: harness.start }, subtitleApi: { start: harness.start },
 }));
 vi.mock("@/lib/taskPreview", async () => import("./taskPreview"));
@@ -83,9 +87,15 @@ describe("useTaskMonitor ordering", () => {
     vi.clearAllMocks();
     harness.flush.mockReset();
     harness.flush.mockResolvedValue(undefined);
+    harness.store.reviewMedia = null;
+    harness.store.subtitleFile = null;
+    harness.store.previous = null;
     harness.store.documentLoading = false;
     harness.store.subtitleSaving = false;
-    harness.store.setPreviewSubtitles.mockImplementation((segments) => { harness.store.subtitles = segments; });
+    harness.store.setPreviewSubtitles.mockImplementation((segments) => {
+      harness.store.previous ??= harness.store.subtitles;
+      harness.store.subtitles = segments;
+    });
     harness.load.mockReset();
     harness.getTask.mockReset();
     harness.cancel.mockReset();
@@ -101,8 +111,19 @@ describe("useTaskMonitor ordering", () => {
     harness.store.taskStatus = "idle";
     harness.store.isProcessing = false;
     harness.store.setCurrentTaskId.mockImplementation((id) => { harness.store.currentTaskId = id; });
-    harness.store.setIsProcessing.mockImplementation((value) => { harness.store.isProcessing = value; });
-    harness.store.setSubtitles.mockImplementation((segments) => { harness.store.subtitles = segments; harness.store.savedSubtitles = segments; });
+    harness.store.setIsProcessing.mockImplementation((value) => {
+      if (!value && harness.store.previous) {
+        harness.store.subtitles = harness.store.previous;
+        harness.store.previous = null;
+      }
+      harness.store.isProcessing = value;
+    });
+    harness.store.setSubtitles.mockImplementation((segments, _result, document) => {
+      Object.assign(harness.store, document, { subtitles: segments, savedSubtitles: segments, previous: null });
+    });
+    harness.store.commitSubtitles.mockImplementation((segments) => { harness.store.subtitles = segments; });
+    harness.store.subtitleDocumentRevision = 1;
+    harness.repair.mockReset();
     harness.store.setTaskState.mockImplementation((_progress, _message, status) => {
       harness.store.status = status; harness.store.taskStatus = status;
     });
@@ -149,12 +170,57 @@ describe("useTaskMonitor ordering", () => {
     expect(harness.store.currentTaskId).toBe("new-task");
   });
 
-  it("keeps cancelled previews different from the persisted input", async () => {
+  it("repairs a current unsaved snapshot without replacing the whole document or marking it saved", async () => {
+    const before = segment("current source");
+    harness.store.subtitles = [before, { ...before, id: 2, text: "untouched neighbour" }];
+    harness.store.savedSubtitles = [segment("saved source")];
+    harness.repair.mockResolvedValue({ task_id: "repair" });
+    await controls.startTask("subtitle-review", { segments: [before], subtitle_file: "/tmp/file.srt" });
+    dispatch(task({ type: "subtitle-review", status: "completed", result: { repaired_segments: [{ ...before, translated: "已修复" }] } }));
+    expect(harness.repair).toHaveBeenCalledOnce();
+    expect(harness.store.subtitles).toHaveLength(2);
+    expect(harness.store.subtitles[0].translated).toBe("已修复");
+    expect(harness.store.subtitles[1].text).toBe("untouched neighbour");
+    expect(hasUnsavedSubtitles(harness.store)).toBe(true);
+    expect(harness.store.setSubtitles).not.toHaveBeenCalled();
+  });
+
+  it.each(["edited", "reopened"])("discards a local repair when the document was %s", async (change) => {
+    const before = segment("source");
+    harness.store.subtitles = [before];
+    harness.store.savedSubtitles = [before];
+    harness.repair.mockResolvedValue({ task_id: "repair" });
+    await controls.startTask("subtitle-review", { segments: [before] });
+    if (change === "edited") harness.store.subtitles = [{ ...before, translated: "人工修改" }];
+    else harness.store.subtitleDocumentRevision++;
+    dispatch(task({ type: "subtitle-review", status: "completed", result: { repaired_segments: [{ ...before, translated: "旧请求结果" }] } }));
+    expect(harness.store.commitSubtitles).not.toHaveBeenCalled();
+    expect(harness.store.setError).toHaveBeenCalledWith(expect.stringContaining("未写入"));
+  });
+  it("does not create an undo step for a valid unchanged local review", async () => {
+    const before = { ...segment("source"), translated: "已有译文" };
+    harness.store.subtitles = [before];
+    harness.store.savedSubtitles = [before];
+    harness.repair.mockResolvedValue({ task_id: "repair" });
+    await controls.startTask("subtitle-review", { segments: [before] });
+    dispatch(task({ type: "subtitle-review", status: "completed", result: { repaired_segments: [before] } }));
+    expect(harness.store.commitSubtitles).not.toHaveBeenCalled();
+    expect(harness.store.setTaskState).toHaveBeenCalledWith(100, expect.stringContaining("无需修改"), "completed");
+  });
+
+  it("forwards structured task review metadata with the matching final document", () => {
+    const result = { subtitle_file: "/tmp/final.srt", segments: [segment("final")], quality_review: { structure: { status: "needs_review", unresolved_boundaries: [1] } } };
+    dispatch(task({ status: "completed", result }));
+    expect(harness.store.setSubtitles).toHaveBeenCalledWith(result.segments, result, { subtitleFile: "/tmp/final.srt" });
+  });
+
+  it("restores the persisted input after cancellation", async () => {
     harness.store.subtitles = [segment("original")];
     harness.store.savedSubtitles = harness.store.subtitles;
     dispatch(task({ preview_revision: 1, preview_segments: [segment("partial")] }));
     await controls.cancelTask();
-    expect(hasUnsavedSubtitles(harness.store)).toBe(true);
+    expect(harness.store.subtitles).toEqual([segment("original")]);
+    expect(hasUnsavedSubtitles(harness.store)).toBe(false);
   });
 
   it.each(["transcribe", "subtitle"] as const)("can translate saved %s recovery delivered with its preview", async (type) => {
@@ -179,9 +245,20 @@ describe("useTaskMonitor ordering", () => {
     expect(harness.load).not.toHaveBeenCalled();
   });
 
-  it("keeps a failed preview unsaved when no recovery file was written", () => {
+  it("discards a failed preview without a recovery file", () => {
     dispatch(task({ status: "failed", preview_revision: 2, preview_segments: [segment("unsaved partial")] }));
-    expect(hasUnsavedSubtitles(harness.store)).toBe(true);
+    expect(harness.store.subtitles).toEqual([]);
+    expect(hasUnsavedSubtitles(harness.store)).toBe(false);
+  });
+
+  it.each(["completed", "failed"] as const)("links the correct source for %s transcription", async status => {
+    harness.start.mockResolvedValue({ task_id: "task-1" });
+    await controls.startTask("transcribe", { file_path: "/tmp/two.mp3" });
+    dispatch(task({ type: "transcribe", status, result: {
+      ...(status === "completed" ? { subtitle_file: "/tmp/two.srt" } : { recovery_file: "/tmp/recovery.srt" }),
+      segments: [segment("preview")],
+    } }));
+    expect(harness.store.reviewMedia).toBe("/tmp/two.mp3");
   });
 
   it("shows an advisory after successful transcription without blocking translation", async () => {
@@ -201,7 +278,7 @@ describe("useTaskMonitor ordering", () => {
       quality_review: { structure: { status: "needs_review", unresolved_boundaries: [19] } },
     } }));
     expect(harness.store.setTaskState).toHaveBeenLastCalledWith(100, expect.stringContaining("第 19 条附近"), "completed");
-    expect(harness.store.setSubtitleFile).toHaveBeenCalledWith("/tmp/final.srt");
+    expect(harness.store.subtitleFile).toBe("/tmp/final.srt");
     expect(harness.store.subtitles).toEqual([segment("final")]);
     expect(harness.store.setError).not.toHaveBeenCalled();
   });
@@ -315,6 +392,26 @@ describe("useTaskMonitor ordering", () => {
     harness.store.subtitles = [segment("user edit")];
     dispatch(done);
     expect(harness.store.subtitles).toEqual([segment("user edit")]);
+  });
+
+  it("shows the actual saved path with completion warnings", () => {
+    dispatch(task({ status: "completed", result: {
+      subtitle_file: "/work/Volvo_processed.srt", segments: [segment("final")], warning: "请复核",
+    } }));
+    expect(harness.store.setTaskState).toHaveBeenLastCalledWith(
+      100, "字幕已保存到 /work/Volvo_processed.srt；请复核", "completed");
+  });
+
+  it.each(["failed", "completed"] as const)("keeps the previous document when a %s result cannot be read", async status => {
+    harness.store.subtitleFile = "/tmp/A.srt";
+    harness.store.subtitles = harness.store.savedSubtitles = [segment("original A")];
+    dispatch(task({preview_revision: 1, preview_segments: [segment("preview B")]}));
+    harness.load.mockRejectedValueOnce(new Error("deleted"));
+    dispatch(task({status, result: status === "failed" ? {recovery_file:"/tmp/B.srt"} : {subtitle_file:"/tmp/B.srt"}}));
+    await vi.waitFor(() => expect(harness.store.setError).toHaveBeenCalledWith(expect.stringContaining("已保留原文档")));
+    expect(harness.store.subtitleFile).toBe("/tmp/A.srt");
+    expect(harness.store.subtitles).toEqual([segment("original A")]);
+    expect(hasUnsavedSubtitles(harness.store)).toBe(false);
   });
 
   it("does not apply an old task's recovery after switching tasks", async () => {

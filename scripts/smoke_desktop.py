@@ -245,6 +245,10 @@ def main() -> int:
                     "MLX Metal inference: ok",
                     "PyTorch MPS inference: ok",
                     "WhisperX alignment import: ok",
+                    "ASR model directory:",
+                    "Optional English alignment:",
+                    "MLX Whisper timing:",
+                    "Transcribe 2 timing:",
                 ),
             )
             print("Verified packaged MLX Metal, PyTorch MPS, and WhisperX imports")
